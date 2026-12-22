@@ -1,5 +1,6 @@
 """Windows community-only policy and game log forwarding tests (no Windows game needed)."""
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -61,6 +62,58 @@ class LauncherPrivacyTests(unittest.TestCase):
             self.assertIn("-RemoteAddress Internet", script)
             self.assertIn("Get-NetFirewallApplicationFilter", script)
             self.assertIn("Get-NetFirewallAddressFilter", script)
+
+    def test_firewall_scripts_preserve_singleton_and_string_parameters(self):
+        game = {"name": "Reave Community block Internet abc", "program": r"C:\Program Files\Reave\Reave.exe"}
+        crash = {"name": "Reave Community block Internet def", "program": r"C:\Program Files\Reave\UnityCrashHandler64.exe"}
+        for rules in ([game], [game, crash]):
+            with patch.object(launcher, "powershell", return_value=subprocess.CompletedProcess([], 0, "REAVE_FIREWALL_NONE", "")) as command:
+                self.assertEqual(launcher.firewall_state(rules), "none")
+            state = command.call_args.args[0]
+            with patch.object(launcher, "powershell", return_value=subprocess.CompletedProcess([], 0, "", "")) as command:
+                launcher.firewall_apply(rules)
+            apply = command.call_args.args[0]
+            with patch.object(launcher, "powershell", return_value=subprocess.CompletedProcess([], 0, "", "")) as command:
+                launcher.firewall_apply(rules, remove=True)
+            remove = command.call_args.args[0]
+            for script in (state, apply, remove):
+                data = script.split("FromBase64String('", 1)[1].split("')", 1)[0]
+                self.assertEqual(json.loads(base64.b64decode(data)), {"rules": rules})
+                self.assertIn("$items=@($payload.rules)", script)
+                self.assertIn("$name=[string]$item.name", script)
+                self.assertIn("-DisplayName $name", script)
+                self.assertNotIn("-DisplayName $item.name", script)
+                self.assertIn("$ProgressPreference='SilentlyContinue'", script)
+            for script in (state, apply):
+                self.assertIn("$program=[string]$item.program", script)
+                self.assertNotIn("-Program $item.program", script)
+            self.assertIn("-Program $program", apply)
+
+    def test_powershell_clixml_errors_are_readable(self):
+        output = '''#< CLIXML
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress"><MS><AV>Preparing modules for first use.</AV></MS></Obj><S S="Error">New-NetFirewallRule : Cannot process argument transformation on parameter 'DisplayName'. Cannot convert value to type _x000D__x000A_</S><S S="Error">System.String._x000D__x000A_</S><S S="Error">At line:1 char:696_x000D__x000A_</S><S S="Error">+ New-NetFirewallRule -DisplayName $item.name_x000D__x000A_</S></Objs>'''
+        detail = launcher.powershell_detail(subprocess.CompletedProcess([], 1, "", output))
+        self.assertIn("Cannot process argument transformation", detail)
+        self.assertIn("System.String.", detail)
+        self.assertNotIn("CLIXML", detail)
+        self.assertNotIn("Preparing modules", detail)
+        self.assertNotIn("At line:", detail)
+        self.assertNotIn("$item.name", detail)
+        self.assertEqual(launcher.powershell_detail(subprocess.CompletedProcess([], 1, "", "plain error")), "plain error")
+
+    def test_setup_firewall_does_not_launch_game_or_simulator(self):
+        game = Path("Reave.exe")
+        runtime = Path("runtime")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), patch.object(launcher.os, "name", "nt"), \
+                patch.object(launcher, "find_game", return_value=game), \
+                patch.object(launcher, "runtime_directory", return_value=runtime), \
+                patch.object(launcher, "configure_firewall") as configure, \
+                patch.object(launcher, "install", side_effect=AssertionError("setup must not download puppetxr")), \
+                patch.object(launcher.subprocess, "call", side_effect=AssertionError("setup must not launch Reave")):
+            self.assertEqual(launcher.main(["--setup-firewall"]), 0)
+        configure.assert_called_once_with(game, remove=False)
+        self.assertIn("installed and verified", output.getvalue())
 
     def test_firewall_verification_is_fail_closed(self):
         game = Path("Reave.exe")

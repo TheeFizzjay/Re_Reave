@@ -5,6 +5,7 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import html
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 VERSION = "0.2.0"
@@ -289,16 +291,68 @@ def powershell(script, elevate=False):
     else:
         command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=120, check=False)
     except subprocess.TimeoutExpired as error:
         raise LauncherError("Windows Firewall command timed out; no game was launched. Retry as Administrator.") from error
+
+
+def powershell_detail(result):
+    for output in (result.stderr, result.stdout):
+        text = str(output or "").strip()
+        if not text:
+            continue
+        if "#< CLIXML" in text or "<Objs" in text:
+            start = text.find("<Objs")
+            xml = text[start:] if start >= 0 else text
+            errors = []
+            try:
+                root = ET.fromstring(xml)
+                for item in root.iter():
+                    if item.tag.rsplit("}", 1)[-1] == "S" and item.get("S") == "Error":
+                        errors.append("".join(item.itertext()))
+            except ET.ParseError:
+                for match in re.findall(r'<S\b[^>]*\bS="Error"[^>]*>(.*?)</S>', xml, re.S):
+                    errors.append(html.unescape(match))
+            lines = []
+            for error in errors:
+                error = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda match: chr(int(match.group(1), 16)), error)
+                for line in error.splitlines():
+                    line = line.strip()
+                    if line and not line.startswith(("At line:", "+ ", "CategoryInfo", "FullyQualifiedErrorId")) and line not in lines:
+                        lines.append(line)
+            if lines:
+                return redact("\n".join(lines))
+            continue
+        return redact(text)
+    return "PowerShell exited with code " + str(result.returncode) + "."
+
+
+def firewall_script_prefix(rules):
+    # Keep the rules array inside an object: Windows PowerShell 5.1 otherwise
+    # unwraps a single-item JSON array when ConvertFrom-Json writes to the pipeline.
+    data = base64.b64encode(json.dumps({"rules": rules}).encode("utf-8")).decode("ascii")
+    return ("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+            "$json=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data + "')); "
+            "$payload=ConvertFrom-Json -InputObject $json; $items=@($payload.rules); ")
 
 
 def firewall_state(rules):
     if not rules:
         return "none"
-    data = base64.b64encode(json.dumps(rules).encode("utf-8")).decode("ascii")
-    script = "$ErrorActionPreference='Stop'; $items=@(ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data + "')))); $present=0; $valid=0; foreach ($item in $items) { $rule=Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue; if ($rule) { $present++; $app=$rule | Get-NetFirewallApplicationFilter; $address=$rule | Get-NetFirewallAddressFilter; if (@($rule).Count -eq 1 -and $rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.Direction -eq 'Outbound' -and $rule.Profile -eq 'Any' -and $app.Program -eq $item.program -and @($address.RemoteAddress) -contains 'Internet') { $valid++ } } }; if ($valid -eq $items.Count) { 'REAVE_FIREWALL_ALL' } elseif ($present -gt 0) { 'REAVE_FIREWALL_PARTIAL' } else { 'REAVE_FIREWALL_NONE' }"
+    script = firewall_script_prefix(rules) + """
+$present=0; $valid=0
+foreach ($item in $items) {
+    $name=[string]$item.name; $program=[string]$item.program
+    $rule=Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
+    if ($rule) {
+        $present++
+        $app=$rule | Get-NetFirewallApplicationFilter
+        $address=$rule | Get-NetFirewallAddressFilter
+        if (@($rule).Count -eq 1 -and $rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.Direction -eq 'Outbound' -and $rule.Profile -eq 'Any' -and $app.Program -eq $program -and @($address.RemoteAddress) -contains 'Internet') { $valid++ }
+    }
+}
+if ($valid -eq $items.Count) { 'REAVE_FIREWALL_ALL' } elseif ($present -gt 0) { 'REAVE_FIREWALL_PARTIAL' } else { 'REAVE_FIREWALL_NONE' }
+"""
     result = powershell(script)
     if result.returncode != 0:
         return "unknown"
@@ -310,19 +364,42 @@ def firewall_state(rules):
 
 
 def firewall_apply(rules, remove=False):
-    data = base64.b64encode(json.dumps(rules).encode("utf-8")).decode("ascii")
-    prefix = "$ErrorActionPreference='Stop'; $items=@(ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data + "')))); "
+    prefix = firewall_script_prefix(rules)
     if remove:
-        script = prefix + "foreach ($item in $items) { Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false }; foreach ($item in $items) { if (Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue) { throw 'Firewall removal verification failed' } }"
+        script = prefix + """
+foreach ($item in $items) {
+    $name=[string]$item.name
+    Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false
+}
+foreach ($item in $items) {
+    $name=[string]$item.name
+    if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) { throw 'Firewall removal verification failed' }
+}
+"""
     else:
-        script = prefix + "foreach ($item in $items) { $rule=Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue; if ($rule) { $rule | Remove-NetFirewallRule -Confirm:$false }; New-NetFirewallRule -DisplayName $item.name -Direction Outbound -Action Block -Program $item.program -RemoteAddress Internet -Profile Any -Enabled True | Out-Null }; foreach ($item in $items) { $rule=Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue; if (-not $rule -or @($rule).Count -ne 1 -or $rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound' -or $rule.Profile -ne 'Any') { throw 'Firewall verification failed' }; $app=$rule | Get-NetFirewallApplicationFilter; $address=$rule | Get-NetFirewallAddressFilter; if ($app.Program -ne $item.program -or -not (@($address.RemoteAddress) -contains 'Internet')) { throw 'Firewall filter verification failed' } }"
+        script = prefix + """
+foreach ($item in $items) {
+    $name=[string]$item.name; $program=[string]$item.program
+    $rule=Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
+    if ($rule) { $rule | Remove-NetFirewallRule -Confirm:$false }
+    New-NetFirewallRule -DisplayName $name -Direction Outbound -Action Block -Program $program -RemoteAddress Internet -Profile Any -Enabled True | Out-Null
+}
+foreach ($item in $items) {
+    $name=[string]$item.name; $program=[string]$item.program
+    $rule=Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
+    if (-not $rule -or @($rule).Count -ne 1 -or $rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound' -or $rule.Profile -ne 'Any') { throw 'Firewall verification failed' }
+    $app=$rule | Get-NetFirewallApplicationFilter
+    $address=$rule | Get-NetFirewallAddressFilter
+    if ($app.Program -ne $program -or -not (@($address.RemoteAddress) -contains 'Internet')) { throw 'Firewall filter verification failed' }
+}
+"""
     try:
         admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
     except (AttributeError, OSError):
         admin = False
     result = powershell(script, elevate=not admin)
     if result.returncode != 0:
-        detail = redact(result.stderr or result.stdout).strip()
+        detail = powershell_detail(result)
         raise LauncherError("Windows Firewall could not be updated. Run as Administrator or use --allow-internet explicitly. " + detail)
 
 
@@ -550,7 +627,7 @@ def parser():
     policy.add_argument("--community-only", dest="community_only", action="store_true", help="block Internet for Reave and Unity crash handlers; allow loopback/LAN (default)")
     policy.add_argument("--allow-internet", dest="community_only", action="store_false", help="remove our firewall rules and explicitly allow original Internet traffic")
     result.set_defaults(community_only=True)
-    result.add_argument("--setup-firewall", action="store_true", help="install/verify the community-only Windows Firewall rules without launching")
+    result.add_argument("--setup-firewall", action="store_true", help="install/verify the community-only rules for normal VR; does not launch Reave or download puppetxr")
     result.add_argument("--remove-firewall", action="store_true", help="remove only the firewall rules created by this launcher")
     result.add_argument("--events-url", default=os.environ.get("REAVE_EVENTS_URL", DEFAULT_EVENTS_URL), help="Discord bot event receiver (default: http://127.0.0.1:8787/events)")
     result.add_argument("--log-file", action="append", default=[], metavar="PATH", help="additional game log file to forward; repeatable")
