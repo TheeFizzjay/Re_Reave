@@ -1,11 +1,12 @@
 # Reave Community: headless server + client mod
 
-This repository contains two matching pieces:
+This repository contains three matching pieces:
 
 | Piece | What it does | Where |
 | --- | --- | --- |
 | **Headless server** | Accepts TCP connections, rooms, shared-token handshakes and player camera positions; no GUI, Unity, or game files required | `server/reave_server.py` |
 | **Client mod** | MelonLoader IL2CPP mod that connects to that server, relays the local camera, and shows simple markers for peers; optional headset-free desktop controls | `client/ReaveCommunity.Client.dll` (prebuilt), `client/` (source) |
+| **Discord bot** | Preserves your Revival setup bot and adds `/setupupdate` plus developer-only joins, online status, game/relay logs and errors | `discord_bot/bot.py` |
 
 **Important:** this is a working community relay/peer overlay, **not a restoration of Alta's original game server**. It does not implement or bypass the original login, matchmaking, raid simulation, combat, AI, loot, inventory persistence, or account services. The supplied `Assembly-CSharp.dll` is an IL2CPP interop wrapper: it contains UI/helpers, not the original networking implementation. The client is compiled and tested against the included server; no Windows Reave executable or headset was available here, so Unity camera/marker integration and the headset-free launch have not been verified in-game.
 
@@ -66,11 +67,12 @@ python3 server/reave_server.py
   "show_markers": true,
   "scene_isolation": true,
   "show_hud": true,
-  "desktop_mode": false
+  "desktop_mode": false,
+  "community_only": true
 }
 ```
 
-Change `host` to the server PC's LAN/public address, choose a unique `name`, and use the same `room` and `token` as your friends. `REAVE_HOST`, `REAVE_PORT`, `REAVE_ROOM`, `REAVE_NAME`, `REAVE_TOKEN`, `REAVE_DESKTOP`, and `REAVE_CLIENT_CONFIG` environment variables can override the corresponding config values/path. The config is read at startup; restart after editing.
+Change `host` to the server PC's LAN/public address, choose a unique `name`, and use the same `room` and `token` as your friends. `REAVE_HOST`, `REAVE_PORT`, `REAVE_ROOM`, `REAVE_NAME`, `REAVE_TOKEN`, `REAVE_DESKTOP`, `REAVE_COMMUNITY_ONLY`, and `REAVE_CLIENT_CONFIG` environment variables can override the corresponding config values/path. The config is read at startup; restart after editing.
 
 The client reconnects automatically. It shows a colored sphere at each peer's camera position when Unity APIs are available; it does not spawn original player avatars. The optional HUD uses Unity IMGUI and may be unavailable if that module is stripped. Connection status, joins/leaves, and errors are always written to the MelonLoader log. `scene_isolation` hides markers from different Unity scene names; set it to `false` if you want to see all peers in the room regardless of scene.
 
@@ -101,6 +103,21 @@ If the launcher cannot download, download [`puppetxr-0.2.0-windows-x64.zip`](htt
 
 `launch-desktop.bat --flat` is a separate fallback: it asks Unity to stop XR and tries to move the active Unity camera, with simple hand markers. In this fallback, hold **right mouse** to look; `1` is body mode, `3` is hands mode, `WASD` moves the left hand, `IJKL` moves the right, `Q/E` moves the left hand down/up, `Z/X` moves the right hand down/up, and `0` resets both. This fallback does **not** emulate OpenXR input or bypass a game-specific VR gate; prefer the native simulator. Neither mode restores Alta's original gameplay or guarantees passage through a server/login loading screen. No Windows Reave build was available here to verify that final game behavior.
 
+## 4. Community-only traffic and developer Discord logs
+
+Your latest log confirms the community relay accepted the client as `#3` and puppetxr initialized Oculus/OpenXR successfully. The screenshot's `AN ERROR HAS OCCURED AND BEEN SENT TO THE DEVELOPER` screen is separate: it is not a response from this relay, and the supplied `Assembly-CSharp.dll` contains no Alta login/matchmaking endpoint implementation. The original game may still show that screen; the community relay does not replace the original login. The screenshot's trace ID is not proof that a report reached Alta.
+
+The updated client is v1.2.0. The desktop launcher now defaults to **community-only**: it installs persistent Windows Firewall rules for `Reave.exe` and any Unity crash-handler executable beside it, blocking outbound Internet while allowing loopback/LAN. It does not modify game assemblies or the system-wide OpenXR runtime. It blocks native outbound traffic; it does not mirror arbitrary packets or redirect unknown Alta endpoints. The first run may prompt for Administrator/UAC; if the rules cannot be installed and verified, the launcher refuses to start Reave rather than silently allowing Alta traffic. The rules remain after exit, so direct launches of the same executable are also covered; `launch-desktop.bat --remove-firewall` removes only our rules, and `--allow-internet` explicitly removes them before launching. Steam, Windows services, and other executables are not blocked. The optional puppetxr download still comes from GitHub, not Alta. The mod also disables Unity analytics/crash-capture APIs where available (`community_only: true`).
+
+To route logs to your Discord bot:
+
+1. Install the bot dependency: `python -m pip install -r discord_bot/requirements.txt`.
+2. Set `DISCORD_TOKEN`, `REAVE_EVENTS_TOKEN` (a separate long random secret), and optionally `REAVE_DISCORD_GUILD_ID` in the bot process. Start `python discord_bot/bot.py`; keep it running.
+3. Run `/setupupdate` in your existing Discord server, or `/make` for a new one. It creates `🧾 LOGS` and developer-only channels for game logs, relay logs, joins/leaves, online status, errors, outbound notices and bot logs. It is safe to rerun and does not alter existing public/staff channels.
+4. Set the same `REAVE_EVENTS_TOKEN` in the relay and launcher environment. The default receiver is `http://127.0.0.1:8787/events`; it is disabled if the token is unset. The game never needs your Discord bot token.
+
+The relay emits joins/leaves, errors, startup/shutdown and an online snapshot every 60 seconds; `--online-interval 0` disables periodic snapshots. The launcher forwards new lines from `MelonLoader/Latest.log`, Unity `Player.log`, and optional `--log-file PATH` files. Logs are sanitized for tokens, credentials, public IPs and Windows usernames before posting; Discord's `@everyone`/`@here` mentions are neutralized. The bot receiver is loopback-only by default; use HTTPS or a trusted VPN for remote senders. See [Discord bot setup](discord_bot/README.md) for commands, permissions and examples.
+
 ## Build and test
 
 The prebuilt `client/ReaveCommunity.Client.dll` is included; no build is required to install it. To rebuild from source, use a .NET SDK with .NET Standard 2.0 support:
@@ -123,7 +140,7 @@ Run the server/protocol tests:
 python -m unittest discover -s tests -v
 ```
 
-The optional compiled-client integration test also runs if `REAVE_TEST_CLIENT=1`, `REAVE_DOTNET_ROOT`, and `REAVE_MELONLOADER_DLL` are configured; it requires Python.NET and a .NET runtime compatible with the client. The default test command does not require these. The launcher tests use a synthetic ZIP and do not download anything; `python client/desktop_launcher.py --game /path/to/Reave.exe --dry-run` shows what would be launched without starting Windows Reave.
+The optional compiled-client integration test also runs if `REAVE_TEST_CLIENT=1`, `REAVE_DOTNET_ROOT`, and `REAVE_MELONLOADER_DLL` are configured; it requires Python.NET and a .NET runtime compatible with the client. The default test command does not require these. Discord setup tests run when `discord.py` is installed; no Discord token or live server is needed. The launcher tests use a synthetic ZIP and do not download anything; `python client/desktop_launcher.py --game /path/to/Reave.exe --dry-run` shows what would be launched without starting Windows Reave or changing firewall rules.
 
 ## What is still needed to restore original gameplay
 

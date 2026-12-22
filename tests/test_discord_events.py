@@ -1,0 +1,183 @@
+"""Private Discord log routing and setup tests; no Discord connection is made."""
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from discord_bot.events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, sanitize, validate_event
+
+
+class EventTests(unittest.TestCase):
+    def test_channel_names_and_routing(self):
+        self.assertEqual(channel_slug("📥・game-logs"), "game-logs")
+        self.assertEqual(channel_slug("🧾 LOGS"), "logs")
+        self.assertEqual(len(LOG_CHANNELS), 7)
+        self.assertEqual(event_channels({"type": "join"}), ("joins-leaves",))
+        self.assertEqual(event_channels({"type": "online"}), ("online-status",))
+        self.assertEqual(event_channels({"type": "game_log", "level": "error"}), ("game-logs", "errors"))
+        self.assertEqual(event_channels({"type": "outbound"}), ("outbound",))
+        self.assertEqual(event_channels({"type": "bot_log"}), ("bot-logs",))
+        self.assertIn("errors", CHANNEL_NAMES)
+
+    def test_redaction_preserves_trace_and_timestamps(self):
+        text = "[17:56:12.248] C:\\Users\\Jay\\Reave\\GameAssembly.dll token=supersecret https://example.test/private?key=hidden 203.0.113.9 @everyone TRACE ID: -1050598968_639335013722179822_0"
+        result = sanitize(text)
+        self.assertIn("[17:56:12.248]", result)
+        self.assertIn("C:\\Users\\<user>\\Reave\\GameAssembly.dll", result)
+        self.assertIn("token=[REDACTED]", result)
+        self.assertNotIn("supersecret", result)
+        self.assertNotIn("hidden", result)
+        self.assertIn("https://example.test/[path-redacted]", result)
+        self.assertIn("[IP]", result)
+        self.assertIn("@ everyone", result)
+        self.assertIn("-1050598968_639335013722179822_0", result)
+        self.assertIn("127.0.0.1", sanitize("relay 127.0.0.1:7777"))
+        self.assertIn("::1", sanitize("loopback ::1"))
+        self.assertIn("[IPv6]", sanitize("remote 2001:db8::1"))
+
+    def test_validation_is_whitelisted(self):
+        event = validate_event({"type": "online", "source": "relay", "online": 2, "max_players": 16,
+                                "rooms": {"lobby": 2}, "players": [{"id": 3, "name": "Jay", "room": "lobby"}],
+                                "token": "do-not-forward"})
+        self.assertEqual(event["online"], 2)
+        self.assertEqual(event["rooms"], {"lobby": 2})
+        self.assertNotIn("token", event)
+        self.assertIn("received_at", event)
+        self.assertIn("2 / 16", event_display(event)[1])
+        with self.assertRaises(ValueError):
+            validate_event({"type": "unknown"})
+        with self.assertRaises(ValueError):
+            validate_event([])
+
+
+if importlib.util.find_spec("discord"):
+    import discord
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from discord_bot.bot import EventHTTP, LEAD, MOD, TEAM, bot, ensure_log_channels, log_overwrites
+
+    class FakeRole:
+        def __init__(self, name):
+            self.name = name
+
+    class FakeChannel:
+        def __init__(self, name, topic=None):
+            self.name, self.topic = name, topic
+            self.edits = []
+            self.sent = []
+
+        async def send(self, **kwargs):
+            self.sent.append(kwargs)
+            return object()
+
+        async def edit(self, **kwargs):
+            self.edits.append(kwargs)
+            if "topic" in kwargs:
+                self.topic = kwargs["topic"]
+
+    class FakeCategory:
+        def __init__(self, name):
+            self.name = name
+            self.text_channels = []
+            self.edits = []
+
+        async def edit(self, **kwargs):
+            self.edits.append(kwargs)
+
+        async def create_text_channel(self, name, **kwargs):
+            channel = FakeChannel(name, kwargs.get("topic"))
+            channel.edits.append(kwargs)
+            self.text_channels.append(channel)
+            return channel
+
+    class FakeGuild:
+        def __init__(self):
+            self.id = 123
+            self.default_role = FakeRole("@everyone")
+            self.me = FakeRole("bot")
+            self.roles = [self.default_role, FakeRole(MOD)]
+            self.categories = []
+
+        async def create_role(self, name, **kwargs):
+            role = FakeRole(name)
+            self.roles.append(role)
+            return role
+
+        async def create_category(self, name, **kwargs):
+            category = FakeCategory(name)
+            category.edits.append(kwargs)
+            self.categories.append(category)
+            return category
+
+    class DiscordSetupTests(unittest.IsolatedAsyncioTestCase):
+        async def test_setupupdate_is_idempotent_and_private(self):
+            guild = FakeGuild()
+            category, created = await ensure_log_channels(guild)
+            self.assertEqual(category.name, LOG_CATEGORY)
+            self.assertEqual(len(category.text_channels), 7)
+            self.assertEqual(len(created), 8)
+            roles = {role.name: role for role in guild.roles}
+            permissions = log_overwrites(guild, roles)
+            self.assertFalse(permissions[guild.default_role].view_channel)
+            self.assertTrue(permissions[roles[LEAD]].view_channel)
+            self.assertFalse(permissions[roles[LEAD]].send_messages)
+            self.assertTrue(permissions[roles[TEAM]].view_channel)
+            self.assertTrue(permissions[guild.me].send_messages)
+            self.assertNotIn(roles[MOD], permissions)
+            _, second = await ensure_log_channels(guild)
+            self.assertEqual(second, [])
+            self.assertEqual(len(category.text_channels), 7)
+            self.assertTrue(all(channel.edits for channel in category.text_channels))
+
+        def test_commands_are_registered(self):
+            self.assertIsNotNone(bot.tree.get_command("setupupdate"))
+            self.assertIsNotNone(bot.tree.get_command("online"))
+            self.assertIsNotNone(bot.tree.get_command("make"))
+
+        async def test_events_go_only_to_their_private_channels(self):
+            from discord_bot.bot import Bot
+            guild = FakeGuild()
+            category, _ = await ensure_log_channels(guild)
+            instance = Bot()
+            await instance.publish(guild, validate_event({"type": "join", "source": "relay", "name": "Jay", "room": "lobby"}))
+            joins = next(channel for channel in category.text_channels if channel_slug(channel.name) == "joins-leaves")
+            game = next(channel for channel in category.text_channels if channel_slug(channel.name) == "game-logs")
+            self.assertEqual(len(joins.sent), 1)
+            self.assertEqual(len(game.sent), 0)
+            await instance.publish(guild, validate_event({"type": "game_log", "source": "game", "level": "error", "message": "failed"}))
+            errors = next(channel for channel in category.text_channels if channel_slug(channel.name) == "errors")
+            self.assertEqual(len(game.sent), 1)
+            self.assertEqual(len(errors.sent), 1)
+
+        async def test_http_receiver_authenticates_and_validates(self):
+            class FakeBot:
+                def __init__(self):
+                    self.events = []
+                def is_ready(self):
+                    return True
+                def target_guild(self):
+                    return object()
+                def enqueue(self, event):
+                    self.events.append(event)
+                    return True
+            fake = FakeBot()
+            receiver = EventHTTP(fake, "secret")
+            app = web.Application()
+            app.router.add_post("/events", receiver.events)
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post("/events", json={"type": "join"})
+                self.assertEqual(response.status, 401)
+                response = await client.post("/events", headers={"Authorization": "Bearer secret"}, json={"type": "bogus"})
+                self.assertEqual(response.status, 400)
+                response = await client.post("/events", headers={"Authorization": "Bearer secret"}, json={"type": "join", "name": "Jay"})
+                self.assertEqual(response.status, 202)
+            self.assertEqual(fake.events[0]["type"], "join")
+            self.assertNotIn("secret", str(fake.events))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -139,6 +139,42 @@ namespace ReaveCommunity.Client
             SetPosition(marker.Transform, pose.X, pose.Y, pose.Z); SetRotation(marker.Transform, pose.Qx, pose.Qy, pose.Qz, pose.Qw);
         }
 
+        public bool DisableTelemetry()
+        {
+            bool changed = false;
+            try
+            {
+                Type analytics = Find("UnityEngine.Analytics.Analytics", "UnityEngine.UnityAnalyticsModule", "UnityEngine.Analytics", "UnityEngine");
+                if (analytics != null)
+                {
+                    changed |= SetStaticBool(analytics, "enabled", false);
+                    changed |= SetStaticBool(analytics, "deviceStatsEnabled", false);
+                    changed |= SetStaticBool(analytics, "limitUserTracking", true);
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                Type crash = Find("UnityEngine.CrashReportHandler.CrashReportHandler", "UnityEngine.CrashReportingModule", "UnityEngine.CrashReportHandler", "UnityEngine");
+                if (crash != null) changed |= SetStaticBool(crash, "enableCaptureExceptions", false);
+            }
+            catch (Exception) { }
+            return changed;
+        }
+
+        private static bool SetStaticBool(Type type, string name, bool value)
+        {
+            try
+            {
+                PropertyInfo property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Static);
+                if (property != null && property.CanWrite && property.PropertyType == typeof(bool)) { property.SetValue(null, value, null); return true; }
+                FieldInfo field = type.GetField(name, BindingFlags.Public | BindingFlags.Static);
+                if (field != null && !field.IsInitOnly && field.FieldType == typeof(bool)) { field.SetValue(null, value); return true; }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
         public bool DisableXR()
         {
             bool changed = false;
@@ -186,7 +222,7 @@ namespace ReaveCommunity.Client
             EnsureHud(); if (!hudAvailable) return false;
             try
             {
-                object box = NewRect(12, 12, 400, desktop ? 130 : 82); object label = NewRect(20, 20, 384, desktop ? 114 : 66);
+                object box = NewRect(12, 12, 400, desktop ? 150 : 82); object label = NewRect(20, 20, 384, desktop ? 134 : 66);
                 if (box == null || label == null) return false;
                 if (guiBox != null) guiBox.Invoke(null, new object[] { box, "" });
                 guiLabel.Invoke(null, new object[] { label, text }); return true;

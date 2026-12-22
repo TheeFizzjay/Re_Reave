@@ -134,10 +134,16 @@ class ClientTests(unittest.TestCase):
             path = Path(directory) / "config.json"
             path.write_text('{"desktop_mode":true}')
             old = Environment.GetEnvironmentVariable("REAVE_DESKTOP")
+            old_community = Environment.GetEnvironmentVariable("REAVE_COMMUNITY_ONLY")
             try:
                 Environment.SetEnvironmentVariable("REAVE_DESKTOP", None)
+                Environment.SetEnvironmentVariable("REAVE_COMMUNITY_ONLY", None)
                 settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
                 self.assertTrue(settings.DesktopMode)
+                self.assertTrue(settings.CommunityOnly)
+                Environment.SetEnvironmentVariable("REAVE_COMMUNITY_ONLY", "0")
+                settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
+                self.assertFalse(settings.CommunityOnly)
                 Environment.SetEnvironmentVariable("REAVE_DESKTOP", "0")
                 settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
                 self.assertFalse(settings.DesktopMode)
@@ -146,6 +152,7 @@ class ClientTests(unittest.TestCase):
                 self.assertTrue(settings.DesktopMode)
             finally:
                 Environment.SetEnvironmentVariable("REAVE_DESKTOP", old)
+                Environment.SetEnvironmentVariable("REAVE_COMMUNITY_ONLY", old_community)
 
     def test_json_and_proof(self):
         value = self.Json.ParseObject('{"name":"A\\nB","n":1.5,"ok":true}')

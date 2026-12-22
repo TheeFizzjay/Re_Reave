@@ -19,6 +19,7 @@ namespace ReaveCommunity.Client
         public bool SceneIsolation = true;
         public bool ShowHud = true;
         public bool DesktopMode = false;
+        public bool CommunityOnly = true;
 
         public static string ConfigPath()
         {
@@ -68,6 +69,7 @@ namespace ReaveCommunity.Client
                     settings.SceneIsolation = GetBool(data, "scene_isolation", settings.SceneIsolation);
                     settings.ShowHud = GetBool(data, "show_hud", settings.ShowHud);
                     settings.DesktopMode = GetBool(data, "desktop_mode", settings.DesktopMode);
+                    settings.CommunityOnly = GetBool(data, "community_only", settings.CommunityOnly);
                 }
             }
             catch (Exception error)
@@ -81,6 +83,7 @@ namespace ReaveCommunity.Client
             string name = Environment.GetEnvironmentVariable("REAVE_NAME"); if (!string.IsNullOrWhiteSpace(name)) settings.Name = name;
             string token = Environment.GetEnvironmentVariable("REAVE_TOKEN"); if (!string.IsNullOrEmpty(token)) settings.Token = token;
             settings.DesktopMode = DesktopControls.Boolean(Environment.GetEnvironmentVariable("REAVE_DESKTOP"), settings.DesktopMode);
+            settings.CommunityOnly = DesktopControls.Boolean(Environment.GetEnvironmentVariable("REAVE_COMMUNITY_ONLY"), settings.CommunityOnly);
             if (!settings.Validate(out string reason))
             {
                 if (warning != null) warning("Invalid client configuration: " + reason + ". Automatic connection disabled.");
@@ -106,7 +109,7 @@ namespace ReaveCommunity.Client
         {
             string[] strings = { "host", "room", "name", "token" }; foreach (string key in strings) if (data.ContainsKey(key) && !(data[key] is string)) throw new FormatException(key + " must be a string");
             string[] integers = { "port", "send_hz", "reconnect_seconds" }; foreach (string key in integers) if (data.ContainsKey(key) && (!(data[key] is double) || (double)data[key] != Math.Truncate((double)data[key]))) throw new FormatException(key + " must be an integer");
-            string[] booleans = { "auto_connect", "show_markers", "scene_isolation", "show_hud", "desktop_mode" }; foreach (string key in booleans) if (data.ContainsKey(key) && !(data[key] is bool)) throw new FormatException(key + " must be true or false");
+            string[] booleans = { "auto_connect", "show_markers", "scene_isolation", "show_hud", "desktop_mode", "community_only" }; foreach (string key in booleans) if (data.ContainsKey(key) && !(data[key] is bool)) throw new FormatException(key + " must be true or false");
         }
 
         private static bool HasControl(string value) { foreach (char c in value) if (c < 32 || c == 127) return true; return false; }
@@ -121,7 +124,7 @@ namespace ReaveCommunity.Client
 
         public static string DefaultJson()
         {
-            return "{\n  \"host\": \"127.0.0.1\",\n  \"port\": 7777,\n  \"room\": \"lobby\",\n  \"name\": \"Player\",\n  \"token\": \"\",\n  \"auto_connect\": true,\n  \"send_hz\": 10,\n  \"reconnect_seconds\": 5,\n  \"show_markers\": true,\n  \"scene_isolation\": true,\n  \"show_hud\": true,\n  \"desktop_mode\": false\n}\n";
+            return "{\n  \"host\": \"127.0.0.1\",\n  \"port\": 7777,\n  \"room\": \"lobby\",\n  \"name\": \"Player\",\n  \"token\": \"\",\n  \"auto_connect\": true,\n  \"send_hz\": 10,\n  \"reconnect_seconds\": 5,\n  \"show_markers\": true,\n  \"scene_isolation\": true,\n  \"show_hud\": true,\n  \"desktop_mode\": false,\n  \"community_only\": true\n}\n";
         }
     }
 }

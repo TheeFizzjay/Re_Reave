@@ -10,5 +10,6 @@
   "show_markers": true,
   "scene_isolation": true,
   "show_hud": true,
-  "desktop_mode": false
+  "desktop_mode": false,
+  "community_only": true
 }

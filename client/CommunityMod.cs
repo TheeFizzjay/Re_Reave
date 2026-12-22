@@ -18,6 +18,11 @@ namespace ReaveCommunity.Client
             settings = Settings.Load(path, Warning);
             bridge = new UnityBridge(Warning);
             client = new CommunityClient(settings, Info, Warning);
+            if (settings.CommunityOnly)
+            {
+                bool telemetry = bridge.DisableTelemetry();
+                Info("Community-only: Unity analytics/crash capture " + (telemetry ? "disabled where available" : "APIs unavailable") + "; the launcher firewall is required to block native Internet traffic.");
+            }
             if (settings.DesktopMode)
             {
                 string runtime = Environment.GetEnvironmentVariable("REAVE_DESKTOP_RUNTIME") ?? "";
@@ -70,6 +75,7 @@ namespace ReaveCommunity.Client
             if (client == null || bridge == null || !settings.ShowHud || closed) return;
             string text = "Reave Community | " + client.State + " | room " + settings.Room + " | " + client.PeerCount + " peer(s)\n" + settings.Host + ":" + settings.Port + " | markers " + (settings.ShowMarkers ? "on" : "off");
             if (settings.DesktopMode) text += runtimeMode ? "\nDesktop headset | 1 body | 3 hands | F1 controls" : "\nFlat fallback | 1 body | 3 hands | 0 reset hands\nWASD / IJKL: hands | right mouse: look";
+            if (settings.DesktopMode) text += "\nCommunity relay only | original login not replaced";
             string error = client.LastError; if (error.Length > 0) text += "\n" + (error.Length > 70 ? error.Substring(0, 67) + "..." : error);
             if (!bridge.DrawHud(text, settings.DesktopMode) && !hudWarning) { hudWarning = true; Info("Unity IMGUI is unavailable; connection status is also written to the MelonLoader log."); }
         }

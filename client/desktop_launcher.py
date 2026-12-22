@@ -2,15 +2,23 @@
 """Launch Windows Reave with a process-local, verified OpenXR headset simulator."""
 
 import argparse
+import base64
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import queue
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -20,6 +28,8 @@ URL = "https://github.com/FlexW/puppetxr/releases/download/v0.2.0/" + ASSET
 SHA256 = "13accc4d9a5873784732133a119fa1128970754be8d79bef355c6a1303037e00"
 RUNTIME_DLL = "bin/puppetxr.dll"
 RUNTIME_MANIFEST = "share/openxr/1/puppetxr.json"
+DEFAULT_EVENTS_URL = "http://127.0.0.1:8787/events"
+FIREWALL_PREFIX = "Reave Community block Internet"
 DEFAULT_CONFIG = {
     "device": "quest2", "controller": "oculus_touch", "runtime_name": "Oculus",
     "accept_time_zero": True, "discover_before_running": True,
@@ -32,6 +42,315 @@ DEFAULT_CONFIG = {
 
 class LauncherError(Exception):
     pass
+
+
+def redact(text, maximum=4000):
+    text = str(text or "").replace("\x00", "")
+    text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\/:]+", r"\1<user>", text)
+    text = re.sub(r"(?i)(/home/)[^/\s:]+", r"\1<user>", text)
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    text = re.sub(r"(?i)\b(token|password|passwd|secret|proof|authorization|cookie|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\bhttps?://[^\s<>\"']+", lambda match: match.group(0).split("://", 1)[0] + "://" + match.group(0).split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1] + "/[path-redacted]", text)
+    text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", lambda match: match.group(0) if match.group(0) in {"127.0.0.1", "0.0.0.0"} else "[IP]", text)
+    text = re.sub(r"(?<![\w:])(?:(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}|[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?![\w:])", lambda match: match.group(0) if match.group(0) in {"::1", "::"} else "[IPv6]", text, flags=re.I)
+    return text.replace("@everyone", "@ everyone").replace("@here", "@ here").replace("```", "` ` `")[:maximum]
+
+
+class EventSender:
+    def __init__(self, url, token):
+        self.url, self.token = url, token
+        self.enabled = bool(token)
+        self.queue = queue.Queue(maxsize=1000)
+        self.worker = None
+        self.warned = False
+
+    def start(self):
+        if self.enabled:
+            self.worker = threading.Thread(target=self.run, name="ReaveDiscordEvents", daemon=True)
+            self.worker.start()
+
+    def emit(self, event):
+        if not self.enabled:
+            return
+        event = dict(event)
+        if "message" in event:
+            event["message"] = redact(event["message"])
+        try:
+            self.queue.put_nowait(event)
+        except queue.Full:
+            if not self.warned:
+                self.warned = True
+                print("[Reave desktop] Discord event queue is full; dropping new log events.", file=sys.stderr)
+
+    def run(self):
+        while True:
+            event = self.queue.get()
+            if event is None:
+                self.queue.task_done()
+                return
+            for attempt in range(2):
+                try:
+                    data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    request = urllib.request.Request(self.url, data=data, method="POST", headers={
+                        "Authorization": "Bearer " + self.token, "Content-Type": "application/json", "User-Agent": "ReaveCommunity-Launcher/1.2",
+                    })
+                    with urllib.request.urlopen(request, timeout=3) as response:
+                        if response.status not in (200, 202):
+                            raise OSError("unexpected event receiver status " + str(response.status))
+                    break
+                except (OSError, urllib.error.URLError) as error:
+                    if attempt == 1 and not self.warned:
+                        self.warned = True
+                        print("[Reave desktop] Discord event receiver unavailable: " + redact(error), file=sys.stderr)
+                    if attempt == 0:
+                        time.sleep(0.25)
+            self.queue.task_done()
+
+    def close(self):
+        if self.worker is None:
+            return
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self.queue.get_nowait(); self.queue.task_done()
+            except queue.Empty:
+                pass
+            self.queue.put_nowait(None)
+        self.worker.join(timeout=3)
+
+
+class LogForwarder:
+    def __init__(self, game, sender, extra=()):
+        self.game, self.sender = game, sender
+        self.paths = game_log_paths(game, extra)
+        self.states = {}
+        self.seen = {}
+        self.batch = []
+        self.batch_size = 0
+        self.stop_event = threading.Event()
+        self.worker = None
+        self.last_flush = time.monotonic()
+
+    def start(self):
+        if not self.sender.enabled:
+            return
+        for path in self.paths:
+            try:
+                info = path.stat()
+                with path.open("rb") as stream:
+                    prefix = stream.read(256)
+                self.states[str(path)] = {"position": info.st_size, "identity": (info.st_dev, info.st_ino), "pending": b"", "prefix": prefix}
+            except OSError:
+                pass
+        self.worker = threading.Thread(target=self.run, name="ReaveGameLogs", daemon=True)
+        self.worker.start()
+
+    def run(self):
+        while not self.stop_event.wait(0.25):
+            self.scan()
+            if time.monotonic() - self.last_flush >= 0.75:
+                self.flush()
+
+    def stop(self):
+        if self.worker is None:
+            return
+        self.stop_event.set()
+        self.worker.join(timeout=2)
+        self.scan()
+        for path, state in self.states.items():
+            if state["pending"]:
+                self.add(state["pending"].decode("utf-8-sig", errors="replace"), Path(path).name)
+                state["pending"] = b""
+        self.flush()
+
+    def scan(self):
+        for path in self.paths:
+            try:
+                info = path.stat()
+                key = str(path)
+                state = self.states.get(key)
+                identity = (info.st_dev, info.st_ino)
+                if state is None:
+                    state = {"position": 0, "identity": identity, "pending": b"", "prefix": None}
+                    self.states[key] = state
+                with path.open("rb") as stream:
+                    prefix = stream.read(256)
+                    if state["identity"] != identity or info.st_size < state["position"] or (state["prefix"] is not None and prefix[:len(state["prefix"])] != state["prefix"]):
+                        state.update(position=0, identity=identity, pending=b"")
+                    state["prefix"] = prefix
+                    if info.st_size <= state["position"]:
+                        continue
+                    stream.seek(state["position"])
+                    data = stream.read(65536)
+                if not data:
+                    continue
+                state["position"] += len(data)
+                data = state["pending"] + data
+                lines = data.split(b"\n")
+                state["pending"] = lines.pop()[-32768:]
+                for raw in lines:
+                    self.add(raw.decode("utf-8-sig", errors="replace").rstrip("\r"), path.name)
+            except OSError:
+                continue
+
+    def add(self, line, source):
+        line = line.strip()
+        if not line:
+            return
+        digest = hashlib.sha256(line.encode("utf-8", errors="replace")).hexdigest()
+        now = time.monotonic()
+        if digest in self.seen and now - self.seen[digest] < 2:
+            return
+        self.seen[digest] = now
+        if len(self.seen) > 2000:
+            self.seen = {key: value for key, value in self.seen.items() if now - value < 60}
+        level = "error" if re.search(r"(?i)\b(error|exception|failed|fatal|trace\s*id)\b", line) else "warning" if re.search(r"(?i)\bwarn(?:ing)?\b", line) else "info"
+        trace = re.search(r"(?i)trace[_ ]?id\s*[:=]?\s*([A-Za-z0-9_.-]+)|(-?\d{8,}_\d{10,}_\d+)", line)
+        if level == "error":
+            event = {"type": "error", "source": "game", "level": "error", "message": line}
+            if trace:
+                event["trace_id"] = trace.group(1) or trace.group(2)
+            self.sender.emit(event)
+        if re.search(r"(?i)https?://|analytics|telemetry|crash\s*report|remoteapi|sent to (?:the )?developer|sending|outbound", line):
+            self.sender.emit({"type": "outbound", "source": "game", "message": line})
+        self.batch.append((source, level, line))
+        self.batch_size += len(line) + 1
+        if len(self.batch) >= 10 or self.batch_size >= 2500:
+            self.flush()
+
+    def flush(self):
+        if not self.batch:
+            self.last_flush = time.monotonic()
+            return
+        grouped = {}
+        for source, level, line in self.batch:
+            item = grouped.setdefault(source, {"level": "info", "lines": []})
+            if level == "error":
+                item["level"] = "warning"  # explicit error events already go to the errors channel
+            elif level == "warning" and item["level"] == "info":
+                item["level"] = level
+            item["lines"].append(line)
+        for source, item in grouped.items():
+            self.sender.emit({"type": "game_log", "source": "game", "level": item["level"],
+                              "message": "[" + source + "]\n" + "\n".join(item["lines"])})
+        self.batch = []
+        self.batch_size = 0
+        self.last_flush = time.monotonic()
+
+
+def game_log_paths(game, extra=()):
+    paths = [game.parent / "MelonLoader" / "Latest.log", game.parent / "MelonLoader" / "Logs" / "Latest.log",
+             game.parent / "Player.log", game.parent / (game.stem + "_Data") / "output_log.txt"]
+    profile = os.environ.get("USERPROFILE")
+    if profile:
+        company, product = "Alta", "Reave"
+        info = game.parent / (game.stem + "_Data") / "app.info"
+        try:
+            lines = info.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            if len(lines) >= 2 and lines[0].strip() and lines[1].strip():
+                company, product = lines[0].strip(), lines[1].strip()
+        except OSError:
+            pass
+        paths.append(Path(profile) / "AppData" / "LocalLow" / company / product / "Player.log")
+    for value in extra:
+        path = Path(value).expanduser()
+        paths.append(path if path.is_absolute() else game.parent / path)
+    unique = []
+    for path in paths:
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
+def firewall_rules(game):
+    programs = [game]
+    for name in ("UnityCrashHandler64.exe", "UnityCrashHandler32.exe", "UnityCrashHandler.exe"):
+        for path in (game.parent / name, game.parent / (game.stem + "_Data") / "Plugins" / "x86_64" / name,
+                     game.parent / (game.stem + "_Data") / "Plugins" / "x86" / name):
+            if path.is_file() and path not in programs:
+                programs.append(path)
+    for path in game.parent.glob("UnityCrashHandler*.exe"):
+        if path.is_file() and path not in programs:
+            programs.append(path)
+    rules = []
+    for program in programs:
+        path = str(program.resolve())
+        digest = hashlib.sha256(os.path.normcase(path).encode("utf-8")).hexdigest()[:12]
+        rules.append({"name": FIREWALL_PREFIX + " " + digest, "program": path})
+    return rules
+
+
+def powershell(script, elevate=False):
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    if elevate:
+        outer = "$p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + encoded + "'; exit $p.ExitCode"
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", outer]
+    else:
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise LauncherError("Windows Firewall command timed out; no game was launched. Retry as Administrator.") from error
+
+
+def firewall_state(rules):
+    if not rules:
+        return "none"
+    data = base64.b64encode(json.dumps(rules).encode("utf-8")).decode("ascii")
+    script = "$ErrorActionPreference='Stop'; $items=@(ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data + "')))); $present=0; $valid=0; foreach ($item in $items) { $rule=Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue; if ($rule) { $present++; $app=$rule | Get-NetFirewallApplicationFilter; $address=$rule | Get-NetFirewallAddressFilter; if (@($rule).Count -eq 1 -and $rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.Direction -eq 'Outbound' -and $rule.Profile -eq 'Any' -and $app.Program -eq $item.program -and @($address.RemoteAddress) -contains 'Internet') { $valid++ } } }; if ($valid -eq $items.Count) { 'REAVE_FIREWALL_ALL' } elseif ($present -gt 0) { 'REAVE_FIREWALL_PARTIAL' } else { 'REAVE_FIREWALL_NONE' }"
+    result = powershell(script)
+    if result.returncode != 0:
+        return "unknown"
+    if "REAVE_FIREWALL_ALL" in result.stdout:
+        return "all"
+    if "REAVE_FIREWALL_PARTIAL" in result.stdout:
+        return "partial"
+    return "none"
+
+
+def firewall_apply(rules, remove=False):
+    data = base64.b64encode(json.dumps(rules).encode("utf-8")).decode("ascii")
+    prefix = "$ErrorActionPreference='Stop'; $items=@(ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data + "')))); "
+    if remove:
+        script = prefix + "foreach ($item in $items) { Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false }; foreach ($item in $items) { if (Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue) { throw 'Firewall removal verification failed' } }"
+    else:
+        script = prefix + "foreach ($item in $items) { $rule=Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue; if ($rule) { $rule | Remove-NetFirewallRule -Confirm:$false }; New-NetFirewallRule -DisplayName $item.name -Direction Outbound -Action Block -Program $item.program -RemoteAddress Internet -Profile Any -Enabled True | Out-Null }; foreach ($item in $items) { $rule=Get-NetFirewallRule -DisplayName $item.name -ErrorAction SilentlyContinue; if (-not $rule -or @($rule).Count -ne 1 -or $rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound' -or $rule.Profile -ne 'Any') { throw 'Firewall verification failed' }; $app=$rule | Get-NetFirewallApplicationFilter; $address=$rule | Get-NetFirewallAddressFilter; if ($app.Program -ne $item.program -or -not (@($address.RemoteAddress) -contains 'Internet')) { throw 'Firewall filter verification failed' } }"
+    try:
+        admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        admin = False
+    result = powershell(script, elevate=not admin)
+    if result.returncode != 0:
+        detail = redact(result.stderr or result.stdout).strip()
+        raise LauncherError("Windows Firewall could not be updated. Run as Administrator or use --allow-internet explicitly. " + detail)
+
+
+def configure_firewall(game, remove=False):
+    rules = firewall_rules(game)
+    if os.name != "nt":
+        return rules
+    state = firewall_state(rules)
+    if remove:
+        if state != "none":
+            firewall_apply(rules, remove=True)
+            if firewall_state(rules) != "none":
+                raise LauncherError("Windows Firewall removal could not be verified; Reave was not launched. Run as Administrator.")
+        return rules
+    if state != "all":
+        firewall_apply(rules)
+        verified = firewall_state(rules)
+        if verified != "all":
+            raise LauncherError("Windows Firewall verification failed; Reave was not launched to avoid sending traffic to Alta. Run as Administrator.")
+    return rules
+
+
+def validate_event_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise LauncherError("Discord event URL must be an http:// or https:// URL.")
+    if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        print("[Reave desktop] Warning: event token is sent over plain HTTP to a non-loopback host; use HTTPS or a trusted VPN.", file=sys.stderr)
 
 
 def script_dir():
@@ -83,7 +402,7 @@ def checksum(path):
 
 
 def download(destination):
-    request = urllib.request.Request(URL, headers={"User-Agent": "ReaveCommunity-Desktop/1.1", "Accept": "application/octet-stream"})
+    request = urllib.request.Request(URL, headers={"User-Agent": "ReaveCommunity-Desktop/1.2", "Accept": "application/octet-stream"})
     try:
         with urllib.request.urlopen(request, timeout=45) as response, destination.open("wb") as output:
             shutil.copyfileobj(response, output, 1024 * 1024)
@@ -202,9 +521,10 @@ def configuration(directory, explicit=None):
     return path
 
 
-def environment(manifest=None, config=None, flat=False):
+def environment(manifest=None, config=None, flat=False, community_only=True):
     result = os.environ.copy()
     result["REAVE_DESKTOP"] = "1"
+    result["REAVE_COMMUNITY_ONLY"] = "1" if community_only else "0"
     if flat:
         for name in ("REAVE_DESKTOP_RUNTIME", "XR_RUNTIME_JSON", "PUPPETXR_CONFIG", "PUPPETXR_RUNTIME_NAME"):
             result.pop(name, None)
@@ -226,7 +546,16 @@ def parser():
     result.add_argument("--install-only", action="store_true", help="download and verify the runtime without starting Reave")
     result.add_argument("--flat", action="store_true", help="try Unity's flat-camera fallback without the native simulator")
     result.add_argument("--no-stereo", action="store_true", help="add Unity's -no-stereo-rendering flag (optional troubleshooting)")
-    result.add_argument("--dry-run", action="store_true", help="print the launch command and environment without starting Reave")
+    policy = result.add_mutually_exclusive_group()
+    policy.add_argument("--community-only", dest="community_only", action="store_true", help="block Internet for Reave and Unity crash handlers; allow loopback/LAN (default)")
+    policy.add_argument("--allow-internet", dest="community_only", action="store_false", help="remove our firewall rules and explicitly allow original Internet traffic")
+    result.set_defaults(community_only=True)
+    result.add_argument("--setup-firewall", action="store_true", help="install/verify the community-only Windows Firewall rules without launching")
+    result.add_argument("--remove-firewall", action="store_true", help="remove only the firewall rules created by this launcher")
+    result.add_argument("--events-url", default=os.environ.get("REAVE_EVENTS_URL", DEFAULT_EVENTS_URL), help="Discord bot event receiver (default: http://127.0.0.1:8787/events)")
+    result.add_argument("--log-file", action="append", default=[], metavar="PATH", help="additional game log file to forward; repeatable")
+    result.add_argument("--no-log-forwarding", action="store_true", help="disable game log forwarding for this launch")
+    result.add_argument("--dry-run", action="store_true", help="print the launch command and environment without starting Reave or changing firewall rules")
     result.add_argument("game_args", nargs=argparse.REMAINDER, help="arguments passed to Reave (prefix with --)")
     return result
 
@@ -234,8 +563,25 @@ def parser():
 def main(argv=None):
     options = parser().parse_args(argv)
     try:
+        if not options.no_log_forwarding and os.environ.get("REAVE_EVENTS_TOKEN"):
+            validate_event_url(options.events_url)
         game = find_game(options.game)
         directory = runtime_directory(game, options.runtime_dir)
+        if options.setup_firewall or options.remove_firewall:
+            if options.setup_firewall and options.remove_firewall:
+                raise LauncherError("Choose --setup-firewall or --remove-firewall, not both.")
+            if options.setup_firewall and not options.community_only:
+                raise LauncherError("--setup-firewall cannot be combined with --allow-internet.")
+            if game is None:
+                raise LauncherError("Could not find Reave.exe. Use --game PATH.")
+            if options.dry_run:
+                print("Windows Firewall rules (no changes): " + ", ".join(rule["name"] for rule in firewall_rules(game)))
+                return 0
+            if os.name != "nt":
+                raise LauncherError("Windows Firewall setup is Windows-only; use --dry-run to inspect the rules.")
+            configure_firewall(game, remove=options.remove_firewall)
+            print("Community firewall rules " + ("removed." if options.remove_firewall else "installed and verified."))
+            return 0
         if options.install_only:
             if options.flat:
                 raise LauncherError("--install-only cannot be combined with --flat.")
@@ -261,7 +607,7 @@ def main(argv=None):
             else:
                 manifest = install(directory, options.archive or os.environ.get("REAVE_RUNTIME_ARCHIVE"))
             config = configuration(directory, options.runtime_config)
-        env = environment(manifest, config, options.flat)
+        env = environment(manifest, config, options.flat, options.community_only)
         arguments = list(options.game_args)
         if arguments and arguments[0] == "--":
             arguments.pop(0)
@@ -277,12 +623,29 @@ def main(argv=None):
         if options.dry_run:
             print("Command: " + subprocess.list2cmdline(command), flush=True)
             print("REAVE_DESKTOP=" + env["REAVE_DESKTOP"], flush=True)
+            print("REAVE_COMMUNITY_ONLY=" + env["REAVE_COMMUNITY_ONLY"], flush=True)
+            print("Discord event forwarding: " + ("disabled" if options.no_log_forwarding or not os.environ.get("REAVE_EVENTS_TOKEN") else options.events_url), flush=True)
             if manifest:
                 print("XR_RUNTIME_JSON=" + env["XR_RUNTIME_JSON"], flush=True)
             return 0
         if os.name != "nt":
             raise LauncherError("Reave and its OpenXR runtime are Windows-only; use --dry-run to inspect the launch command.")
-        return subprocess.call(command, cwd=str(game.parent), env=env)
+        rules = configure_firewall(game, remove=not options.community_only)
+        sender = EventSender(options.events_url, "" if options.no_log_forwarding else os.environ.get("REAVE_EVENTS_TOKEN", ""))
+        sender.start()
+        if options.community_only:
+            print("Community-only: Internet blocked for Reave and Unity crash handlers; loopback/LAN relay allowed.", flush=True)
+            sender.emit({"type": "outbound", "source": "launcher", "message": "Internet blocked for " + ", ".join(Path(rule["program"]).name for rule in rules) + "; loopback/LAN relay allowed."})
+        else:
+            print("Community firewall rules removed; original Internet traffic is explicitly allowed.", flush=True)
+            sender.emit({"type": "outbound", "source": "launcher", "message": "Community firewall rules removed; original Internet traffic explicitly allowed."})
+        logs = LogForwarder(game, sender, options.log_file)
+        logs.start()
+        try:
+            return subprocess.call(command, cwd=str(game.parent), env=env)
+        finally:
+            logs.stop()
+            sender.close()
     except (LauncherError, OSError, ValueError, zipfile.BadZipFile) as error:
         print("[Reave desktop] " + str(error), file=sys.stderr)
         return 1

@@ -9,4 +9,5 @@ client/lib/
 client/*.zip
 UserData/
 *.log
+.env
 # Keep the original DLL and the small prebuilt client deliverable tracked.

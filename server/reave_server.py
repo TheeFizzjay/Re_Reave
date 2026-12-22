@@ -17,6 +17,9 @@ import secrets
 import signal
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -26,6 +29,102 @@ DEFAULT_PORT = 7777
 MAX_LINE = 4096
 ROOM_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 LOG = logging.getLogger("reave.community")
+EVENT_LOG = logging.getLogger("reave.community.events")
+DEFAULT_EVENTS_URL = "http://127.0.0.1:8787/events"
+
+
+def safe_event_text(value: Any, maximum: int = 2000) -> str:
+    text = str(value or "").replace("\x00", "")
+    text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\/:]+", r"\1<user>", text)
+    text = re.sub(r"(?i)\b(token|password|secret|proof|authorization|cookie|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", lambda match: match.group(0) if match.group(0) in {"127.0.0.1", "0.0.0.0"} else "[IP]", text)
+    return text.replace("@everyone", "@ everyone").replace("@here", "@ here")[:maximum]
+
+
+class EventSink:
+    """Optional, bounded HTTP forwarding to the bot. Never sends the relay token."""
+
+    def __init__(self, url: str = DEFAULT_EVENTS_URL, token: str = ""):
+        self.url = url
+        self.token = token
+        self.enabled = bool(token)
+        if self.enabled:
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError("Discord event URL must be an http:// or https:// URL")
+            if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                EVENT_LOG.warning("Discord event token will be sent over plain HTTP; use HTTPS or a trusted VPN")
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        self.worker: Optional[asyncio.Task] = None
+        self.warned = False
+
+    def emit(self, event: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        if "message" in event:
+            event = {**event, "message": safe_event_text(event["message"])}
+        if self.queue.full():
+            if not self.warned:
+                self.warned = True
+                EVENT_LOG.warning("Discord event queue is full; new events are being dropped")
+            return
+        self.queue.put_nowait(event)
+
+    async def start(self) -> None:
+        if self.enabled and self.worker is None:
+            self.worker = asyncio.create_task(self.run())
+
+    async def close(self) -> None:
+        if self.worker is None:
+            return
+        try:
+            await asyncio.wait_for(self.queue.join(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
+        self.worker.cancel()
+        try:
+            await self.worker
+        except asyncio.CancelledError:
+            pass
+
+    async def run(self) -> None:
+        while True:
+            event = await self.queue.get()
+            try:
+                for attempt in range(2):
+                    try:
+                        await asyncio.to_thread(self.post, event)
+                        break
+                    except (OSError, urllib.error.URLError) as error:
+                        if attempt == 1 and not self.warned:
+                            self.warned = True
+                            EVENT_LOG.warning("Discord event receiver unavailable: %s", safe_event_text(error))
+                        if attempt == 0:
+                            await asyncio.sleep(0.25)
+            finally:
+                self.queue.task_done()
+
+    def post(self, event: dict[str, Any]) -> None:
+        data = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        request = urllib.request.Request(self.url, data=data, method="POST", headers={
+            "Authorization": "Bearer " + self.token, "Content-Type": "application/json", "User-Agent": "ReaveCommunity-Relay/1.2",
+        })
+        with urllib.request.urlopen(request, timeout=3) as response:
+            if response.status not in (200, 202):
+                raise OSError("unexpected event receiver status " + str(response.status))
+
+
+class EventLogHandler(logging.Handler):
+    def __init__(self, sink: EventSink):
+        super().__init__(logging.INFO)
+        self.sink = sink
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.name != LOG.name:
+            return
+        level = "error" if record.levelno >= logging.ERROR else "warning" if record.levelno >= logging.WARNING else "info"
+        self.sink.emit({"type": "server_log", "source": "relay", "level": level, "message": safe_event_text(record.getMessage())})
 
 
 class ProtocolError(Exception):
@@ -111,6 +210,7 @@ class Peer:
     scene: Optional[str] = None
     pose: Optional[dict[str, float]] = None
     joined: bool = False
+    leave_reason: str = "disconnected"
     last_seen: float = field(default_factory=time.monotonic)
     last_ping: float = field(default_factory=time.monotonic)
     pose_window: float = field(default_factory=time.monotonic)
@@ -145,7 +245,7 @@ class Peer:
 
 class CommunityServer:
     def __init__(self, host: str = "0.0.0.0", port: int = DEFAULT_PORT, max_players: int = 16,
-                 token: str = "", timeout: int = 30):
+                 token: str = "", timeout: int = 30, events: Optional[EventSink] = None, online_interval: int = 60):
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
         if not 1 <= max_players <= 64:
@@ -154,15 +254,36 @@ class CommunityServer:
             raise ValueError("timeout must be at least 10 seconds")
         if len(token) > 128:
             raise ValueError("token must be at most 128 characters")
+        if online_interval < 0:
+            raise ValueError("online interval cannot be negative")
         self.host = host
         self.port = port
         self.max_players = max_players
         self.token = token
         self.timeout = timeout
+        self.events = events if events is not None else EventSink()
+        self.online_interval = online_interval
+        self.online_task: Optional[asyncio.Task] = None
         self.peers: dict[int, Peer] = {}
         self.ids = itertools.count(1)
         self.server: Optional[asyncio.AbstractServer] = None
         self.stopping = False
+
+    def snapshot(self) -> dict[str, Any]:
+        players = [peer for peer in self.peers.values() if peer.joined]
+        rooms: dict[str, int] = {}
+        for peer in players:
+            rooms[peer.room] = rooms.get(peer.room, 0) + 1
+        return {"type": "online", "source": "relay", "online": len(players), "max_players": self.max_players,
+                "rooms": rooms, "players": [{"id": peer.identifier, "name": peer.name, "room": peer.room} for peer in players]}
+
+    def emit_online(self) -> None:
+        self.events.emit(self.snapshot())
+
+    async def online_loop(self) -> None:
+        while not self.stopping:
+            await asyncio.sleep(self.online_interval)
+            self.emit_online()
 
     async def send(self, peer: Peer, message: dict[str, Any]) -> bool:
         if peer.writer.is_closing():
@@ -198,6 +319,9 @@ class CommunityServer:
         await self.send(peer, {"type": "welcome", "id": peer.identifier, "room": room,
                                "max_players": self.max_players, "players": peers})
         await self.broadcast(room, {"type": "joined", "player": peer.public()}, exclude=peer.identifier)
+        self.events.emit({"type": "join", "source": "relay", "name": name, "room": room,
+                          "player_id": peer.identifier, "online": len([p for p in self.peers.values() if p.joined])})
+        self.emit_online()
         LOG.info("+ %s (#%d) room=%s from %s (%d/%d)", name, peer.identifier, room, peer.remote,
                  len([p for p in self.peers.values() if p.joined]), self.max_players)
 
@@ -234,6 +358,7 @@ class CommunityServer:
         elif kind == "pong":
             pass
         elif kind == "leave":
+            peer.leave_reason = "left"
             return False
         else:
             raise ProtocolError("unknown_message")
@@ -255,6 +380,7 @@ class CommunityServer:
                 now = time.monotonic()
                 if now - peer.last_seen >= self.timeout:
                     if peer.joined:
+                        peer.leave_reason = "timeout"
                         LOG.info("- %s (#%d) timed out", peer.name, peer.identifier)
                     return
                 if not peer.joined and now - peer.last_ping >= 10:
@@ -283,6 +409,9 @@ class CommunityServer:
                     if not await self.message(peer, decode(raw)):
                         return
                 except ProtocolError as error:
+                    peer.leave_reason = str(error)
+                    self.events.emit({"type": "error", "source": "relay", "level": "error", "reason": str(error),
+                                      "message": "Rejected client message: " + str(error), "name": peer.name, "room": peer.room})
                     await self.send(peer, {"type": "error", "reason": str(error)})
                     return
         except (ConnectionError, OSError) as error:
@@ -291,6 +420,10 @@ class CommunityServer:
             self.peers.pop(peer.identifier, None)
             if peer.joined:
                 await self.broadcast(peer.room, {"type": "left", "id": peer.identifier, "name": peer.name})
+                self.events.emit({"type": "leave", "source": "relay", "name": peer.name, "room": peer.room,
+                                  "player_id": peer.identifier, "reason": peer.leave_reason,
+                                  "online": len([p for p in self.peers.values() if p.joined])})
+                self.emit_online()
                 LOG.info("- %s (#%d) room=%s", peer.name, peer.identifier, peer.room)
             writer.close()
             try:
@@ -299,19 +432,35 @@ class CommunityServer:
                 pass
 
     async def start(self) -> None:
+        await self.events.start()
         self.server = await asyncio.start_server(self.handle, self.host, self.port, limit=MAX_LINE)
         self.port = self.server.sockets[0].getsockname()[1]
+        self.events.emit({"type": "server_start", "source": "relay", "message": f"Community relay listening on port {self.port}; capacity {self.max_players}."})
+        self.emit_online()
+        if self.online_interval > 0 and self.events.enabled:
+            self.online_task = asyncio.create_task(self.online_loop())
         LOG.info("Reave Community server v%s listening on %s:%d (TCP); max=%d; token=%s",
                  VERSION, self.host, self.port, self.max_players, "required" if self.token else "disabled")
 
     async def close(self) -> None:
+        if self.stopping:
+            return
         self.stopping = True
+        if self.online_task is not None:
+            self.online_task.cancel()
+            try:
+                await self.online_task
+            except asyncio.CancelledError:
+                pass
         if self.server:
             self.server.close()
             await self.server.wait_closed()
         for peer in list(self.peers.values()):
             peer.writer.close()
         self.peers.clear()
+        self.emit_online()
+        self.events.emit({"type": "server_stop", "source": "relay", "message": "Community relay stopped."})
+        await self.events.close()
 
 
 def arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -322,6 +471,8 @@ def arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--token", default=os.environ.get("REAVE_TOKEN", ""), help="shared token; prefer REAVE_TOKEN environment variable")
     parser.add_argument("--timeout", type=int, default=30, help="disconnect after seconds without traffic (minimum 10; default 30)")
     parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
+    parser.add_argument("--events-url", default=os.environ.get("REAVE_EVENTS_URL", DEFAULT_EVENTS_URL), help="local Discord bot event receiver (default: http://127.0.0.1:8787/events)")
+    parser.add_argument("--online-interval", type=int, default=60, help="seconds between Discord online snapshots; 0 disables periodic snapshots (default: 60)")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
@@ -332,11 +483,17 @@ def arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error("--timeout must be at least 10")
     if len(args.token) > 128:
         parser.error("--token must be at most 128 characters")
+    if args.online_interval < 0:
+        parser.error("--online-interval cannot be negative")
     return args
 
 
 async def main_async(args: argparse.Namespace) -> None:
-    server = CommunityServer(args.host, args.port, args.max_players, args.token, args.timeout)
+    sink = EventSink(args.events_url, os.environ.get("REAVE_EVENTS_TOKEN", ""))
+    handler = EventLogHandler(sink) if sink.enabled else None
+    if handler is not None:
+        LOG.addHandler(handler)
+    server = CommunityServer(args.host, args.port, args.max_players, args.token, args.timeout, sink, args.online_interval)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     if sys.platform != "win32":
@@ -349,8 +506,10 @@ async def main_async(args: argparse.Namespace) -> None:
     try:
         await stop.wait()
     finally:
-        await server.close()
         LOG.info("server stopped")
+        await server.close()
+        if handler is not None:
+            LOG.removeHandler(handler)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -360,7 +519,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         asyncio.run(main_async(args))
     except KeyboardInterrupt:
         pass
-    except OSError as error:
+    except (OSError, ValueError) as error:
         LOG.error("cannot start server: %s", error)
         return 1
     return 0
