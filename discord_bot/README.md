@@ -1,6 +1,6 @@
 # Reave Revival Discord bot
 
-This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `!setupupdate` and `/setupupdate`, private developer logs, and a local authenticated event receiver for the community relay and game launcher.
+This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `!setupupdate` and `/setupupdate`, private developer logs, and a loopback-by-default event receiver for the community relay and optional developer launcher. Normal VR clients forward through the relay, not directly to Discord.
 
 ## Install
 
@@ -16,7 +16,8 @@ Windows PowerShell:
 
 ```powershell
 $env:DISCORD_TOKEN = "your-discord-bot-token"
-$env:REAVE_EVENTS_TOKEN = "a-different-long-random-secret"
+# Optional when the bot and relay are on the same PC:
+# $env:REAVE_EVENTS_TOKEN = "a-different-long-random-secret"
 $env:REAVE_DISCORD_GUILD_ID = "your-discord-server-id"
 py -3 discord_bot/bot.py
 ```
@@ -25,7 +26,8 @@ Linux/macOS:
 
 ```bash
 export DISCORD_TOKEN='your-discord-bot-token'
-export REAVE_EVENTS_TOKEN='a-different-long-random-secret'
+# Optional when the bot and relay are on the same PC:
+# export REAVE_EVENTS_TOKEN='a-different-long-random-secret'
 export REAVE_DISCORD_GUILD_ID='your-discord-server-id'
 python3 discord_bot/bot.py
 ```
@@ -46,7 +48,7 @@ python3 discord_bot/bot.py
 
 | Channel | Contents |
 | --- | --- |
-| `📥・game-logs` | Sanitized MelonLoader/Unity log lines from the Windows launcher |
+| `📥・game-logs` | Sanitized MelonLoader/Unity log lines from normal VR through the relay, or from the optional developer launcher |
 | `🖥️・server-logs` | Community relay startup, shutdown and diagnostics |
 | `🚪・joins-leaves` | Successful relay joins and departures, with room and reason |
 | `🟢・online-status` | One edited status message with player count, rooms and names |
@@ -56,15 +58,14 @@ python3 discord_bot/bot.py
 
 ## Connect the relay and game launcher
 
-Run the bot, relay, and game on the same PC for the default setup. Set the same `REAVE_EVENTS_TOKEN` in each process; this is separate from the relay's `REAVE_TOKEN` and is never sent to Discord as a message. The receiver defaults to `http://127.0.0.1:8787/events` and is disabled if the event token is unset. `REAVE_EVENTS_PORT` changes the port; `REAVE_EVENTS_HOST` changes the bind address.
+Run the bot and relay on the same PC for the default setup. The receiver starts automatically on `http://127.0.0.1:8787/events`; when neither process sets `REAVE_EVENTS_TOKEN`, only loopback connections are accepted and no token is needed. If you set a token on the bot, set the same token on the relay (and optional developer launcher); it is separate from the relay's `REAVE_TOKEN` and is never sent to Discord as a message. `REAVE_EVENTS_PORT` changes the port; `REAVE_EVENTS_HOST` changes the bind address; `REAVE_EVENTS_ENABLED=0` explicitly disables forwarding/receiving.
 
 ```powershell
-$env:REAVE_EVENTS_TOKEN = "the-same-long-random-secret"
 py -3 server/reave_server.py
 ```
 
-The relay emits joins, leaves, errors, startup/shutdown and an online snapshot every 60 seconds. `--online-interval 0` disables periodic snapshots; joins/leaves still update the status. The launcher forwards new lines from `MelonLoader/Latest.log`, Unity `Player.log`, and optional `--log-file PATH` files. It does not send old log files or raw secrets; paths, IPs and tokens are redacted. The bot also redacts before posting.
+The relay emits joins, leaves, errors, startup/shutdown and an online snapshot every 60 seconds. `--online-interval 0` disables periodic snapshots; joins/leaves still update the status. Normal VR clients (v1.3.0+) send bounded, sanitized current-session `MelonLoader/Latest.log` and Unity `Player.log` diagnostics through their existing relay connection. Players need no Discord token, Python, firewall changes, or administrator privileges. The optional developer launcher forwards new lines and optional `--log-file PATH` files; it does not send old log files. Paths, IPs and tokens are redacted before forwarding and again by the bot.
 
-For a remote setup, set `REAVE_EVENTS_URL` to the bot receiver URL and bind the bot with `REAVE_EVENTS_HOST=0.0.0.0` only behind a trusted VPN/firewall or HTTPS reverse proxy. The receiver uses bearer authentication; plain HTTP outside loopback is not encrypted. The game and relay never need the Discord bot token.
+For a remote setup, set `REAVE_EVENTS_URL` on the relay to the bot receiver URL and set the same `REAVE_EVENTS_TOKEN` on **bot and relay only**. Bind the bot with `REAVE_EVENTS_HOST=0.0.0.0` only behind a trusted VPN or HTTPS reverse proxy; a non-loopback bind without a token is rejected. Plain HTTP outside loopback is not encrypted. The game and relay never need the Discord bot token; players never need the separate event token.
 
-If the bot is offline, relay/game operation continues; event delivery is best-effort and bounded. Run `!setupupdate` or `/setupupdate` before expecting logs to appear. The launcher blocks native Internet traffic; it forwards log lines and policy notices, not arbitrary network packets or unknown Alta API payloads.
+Run `!setupupdate` or `/setupupdate` to create private log channels. The bot queues up to 100 events and the latest online snapshot when channels are missing; rerunning setup flushes them. `http://127.0.0.1:8787/health` reports bot readiness, selected guild, and missing channels. If the bot is offline or returns an authentication/guild error, the relay/launcher warns in its console; gameplay continues and delivery is best-effort/bounded. The default developer launcher leaves Windows Firewall unchanged; explicit firewall options are optional and not required by VR players. The bot receives log lines and policy notices, not arbitrary network packets or unknown Alta API payloads.

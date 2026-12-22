@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using MelonLoader;
 
 namespace ReaveCommunity.Client
@@ -9,8 +10,10 @@ namespace ReaveCommunity.Client
         private CommunityClient client;
         private UnityBridge bridge;
         private DesktopControls desktop;
+        private GameDiagnostics diagnostics;
+        private readonly List<string> earlyWarnings = new List<string>();
         private DateTime lastSample = DateTime.MinValue, lastDesktop = DateTime.MinValue;
-        private bool hudWarning, closed, runtimeMode, cameraWarning, xrDisabled;
+        private bool hudWarning, closed, runtimeMode, cameraWarning, xrDisabled, forwarding;
 
         public override void OnInitializeMelon()
         {
@@ -18,10 +21,13 @@ namespace ReaveCommunity.Client
             settings = Settings.Load(path, Warning);
             bridge = new UnityBridge(Warning);
             client = new CommunityClient(settings, Info, Warning);
+            forwarding = settings.Diagnostics && !string.Equals(Environment.GetEnvironmentVariable("REAVE_LAUNCHER_LOGS"), "1", StringComparison.Ordinal);
+            foreach (string early in earlyWarnings) SendClientDiagnostic("warning", early);
+            earlyWarnings.Clear();
             if (settings.CommunityOnly)
             {
                 bool telemetry = bridge.DisableTelemetry();
-                Info("Community-only: Unity analytics/crash capture " + (telemetry ? "disabled where available" : "APIs unavailable") + "; the launcher firewall is required to block native Internet traffic.");
+                Info("Community-only: Unity analytics/crash capture " + (telemetry ? "disabled where available" : "APIs unavailable") + ". This is not a native firewall; no administrator or firewall setup is required for VR.");
             }
             if (settings.DesktopMode)
             {
@@ -37,6 +43,13 @@ namespace ReaveCommunity.Client
                 }
             }
             Info("Reave Community Client v" + Protocol.ClientVersion + "; config: " + path);
+            if (forwarding)
+            {
+                diagnostics = new GameDiagnostics(GameDiagnostics.GameDirectory(), client.QueueDiagnostic);
+                diagnostics.Start();
+                Info("VR game diagnostics enabled: sanitized MelonLoader/Unity logs are queued for the community relay; no Discord token or PC admin changes are needed by players.");
+            }
+            else Info(settings.Diagnostics ? "Game log forwarding is handled by the optional desktop launcher." : "Game diagnostics disabled; relay joins and online status are independent.");
             string product = bridge.ProductName();
             if (product.Length > 0 && product.IndexOf("reave", StringComparison.OrdinalIgnoreCase) < 0)
                 Warning("Unity product name is '" + product + "'; continuing, but install this mod only in Reave.");
@@ -88,9 +101,20 @@ namespace ReaveCommunity.Client
         private void Shutdown()
         {
             if (closed) return; closed = true;
+            if (diagnostics != null) diagnostics.Stop();
             if (client != null) client.Stop(); if (bridge != null) bridge.Clear();
         }
-        private static void Info(string text) { MelonLogger.Msg("[Reave Community] " + text); }
-        private static void Warning(string text) { MelonLogger.Warning("[Reave Community] " + text); }
+        private void Info(string text) { MelonLogger.Msg("[Reave Community] " + text); SendClientDiagnostic("info", text); }
+        private void Warning(string text)
+        {
+            MelonLogger.Warning("[Reave Community] " + text);
+            if (client == null) { if (earlyWarnings.Count < 8) earlyWarnings.Add(text); }
+            else SendClientDiagnostic("warning", text);
+        }
+        private void SendClientDiagnostic(string level, string text)
+        {
+            if (!forwarding || client == null) return;
+            var value = GameDiagnostics.GameEvent("game_log", level, text); value["source"] = "client"; client.QueueDiagnostic(value);
+        }
     }
 }

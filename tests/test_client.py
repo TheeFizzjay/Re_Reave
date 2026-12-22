@@ -7,8 +7,10 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,10 +32,11 @@ class ClientTests(unittest.TestCase):
         import clr
         clr.AddReference(loader)
         clr.AddReference(str(ROOT / "client" / "ReaveCommunity.Client.dll"))
-        from ReaveCommunity.Client import CommunityClient, DesktopControls, DesktopInput, Json, Pose, Protocol, Settings
-        from System import Action, String
-        cls.CommunityClient, cls.DesktopControls, cls.DesktopInput, cls.Json, cls.Pose, cls.Protocol, cls.Settings = CommunityClient, DesktopControls, DesktopInput, Json, Pose, Protocol, Settings
-        cls.Action, cls.String = Action, String
+        from ReaveCommunity.Client import CommunityClient, DesktopControls, DesktopInput, GameDiagnostics, Json, Pose, Protocol, Settings
+        from System import Action, Array, DateTime, Object, String
+        from System.Collections.Generic import Dictionary
+        cls.CommunityClient, cls.DesktopControls, cls.DesktopInput, cls.GameDiagnostics, cls.Json, cls.Pose, cls.Protocol, cls.Settings = CommunityClient, DesktopControls, DesktopInput, GameDiagnostics, Json, Pose, Protocol, Settings
+        cls.Action, cls.Array, cls.DateTime, cls.Object, cls.String, cls.Dictionary = Action, Array, DateTime, Object, String, Dictionary
 
     def port(self):
         with socket.socket() as sock:
@@ -64,7 +67,10 @@ class ClientTests(unittest.TestCase):
         client = None
         peer = None
         try:
-            self.assertIn("listening", process.stdout.readline())
+            startup = process.stdout.readline()
+            while "listening" not in startup and startup:
+                startup = process.stdout.readline()
+            self.assertIn("listening", startup)
             settings = self.Settings(); settings.Host = "127.0.0.1"; settings.Port = port; settings.Room = "lobby"; settings.Name = "CSharp"; settings.Token = "secret"; settings.AutoConnect = True; settings.SendHz = 10; settings.ReconnectSeconds = 1
             logs = []
             client = self.CommunityClient(settings, self.Action[self.String](lambda value: logs.append(str(value))), self.Action[self.String](lambda value: logs.append(str(value))))
@@ -91,6 +97,43 @@ class ClientTests(unittest.TestCase):
             if client is not None: client.Stop()
             if peer is not None: peer.close()
             process.terminate(); process.wait(timeout=5); process.stdout.close()
+
+    def test_vr_client_forwards_through_relay_without_discord_token(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.headers.get("Authorization"), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(202); self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        receiver = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=receiver.serve_forever, daemon=True); thread.start()
+        port = self.port(); env = os.environ.copy(); env.update({"REAVE_EVENTS_ENABLED": "1", "REAVE_EVENTS_TOKEN": ""})
+        process = subprocess.Popen([sys.executable, str(ROOT / "server" / "reave_server.py"), "--host", "127.0.0.1", "--port", str(port), "--events-url", f"http://127.0.0.1:{receiver.server_port}/events", "--online-interval", "0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        client = None
+        try:
+            startup = process.stdout.readline()
+            while "listening" not in startup and startup:
+                startup = process.stdout.readline()
+            self.assertIn("listening", startup)
+            settings = self.Settings(); settings.Host = "127.0.0.1"; settings.Port = port; settings.Name = "VR"; settings.DesktopMode = False; settings.Diagnostics = True
+            logs = []
+            client = self.CommunityClient(settings, self.Action[self.String](lambda value: logs.append(str(value))), self.Action[self.String](lambda value: logs.append(str(value))))
+            client.Start(); self.wait(lambda: client.Connected)
+            event = self.GameDiagnostics.GameEvent("game_log", "error", "Trace ID: -826143806_639385065486252530_0 token=hidden", "-826143806_639385065486252530_0")
+            client.QueueDiagnostic(event)
+            self.wait(lambda: any(item[1].get("type") == "game_log" and item[1].get("trace_id") == "-826143806_639385065486252530_0" for item in received))
+            forwarded = next(item for item in received if item[1].get("trace_id") == "-826143806_639385065486252530_0")
+            self.assertIsNone(forwarded[0]); self.assertEqual(forwarded[1]["name"], "VR")
+            self.assertNotIn("hidden", forwarded[1]["message"])
+            self.assertTrue(any("forwarding through the community relay" in line for line in logs))
+        finally:
+            if client is not None: client.Stop()
+            process.terminate(); process.wait(timeout=5); process.stdout.close()
+            receiver.shutdown(); receiver.server_close(); thread.join(timeout=2)
 
     def test_desktop_movement_and_hands(self):
         pose = self.Pose(); pose.Qw = 1
@@ -135,12 +178,19 @@ class ClientTests(unittest.TestCase):
             path.write_text('{"desktop_mode":true}')
             old = Environment.GetEnvironmentVariable("REAVE_DESKTOP")
             old_community = Environment.GetEnvironmentVariable("REAVE_COMMUNITY_ONLY")
+            old_diagnostics = Environment.GetEnvironmentVariable("REAVE_DIAGNOSTICS")
             try:
                 Environment.SetEnvironmentVariable("REAVE_DESKTOP", None)
                 Environment.SetEnvironmentVariable("REAVE_COMMUNITY_ONLY", None)
+                Environment.SetEnvironmentVariable("REAVE_DIAGNOSTICS", None)
                 settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
                 self.assertTrue(settings.DesktopMode)
                 self.assertTrue(settings.CommunityOnly)
+                self.assertTrue(settings.Diagnostics)
+                Environment.SetEnvironmentVariable("REAVE_DIAGNOSTICS", "0")
+                settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
+                self.assertFalse(settings.Diagnostics)
+                Environment.SetEnvironmentVariable("REAVE_DIAGNOSTICS", None)
                 Environment.SetEnvironmentVariable("REAVE_COMMUNITY_ONLY", "0")
                 settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
                 self.assertFalse(settings.CommunityOnly)
@@ -153,6 +203,55 @@ class ClientTests(unittest.TestCase):
             finally:
                 Environment.SetEnvironmentVariable("REAVE_DESKTOP", old)
                 Environment.SetEnvironmentVariable("REAVE_COMMUNITY_ONLY", old_community)
+                Environment.SetEnvironmentVariable("REAVE_DIAGNOSTICS", old_diagnostics)
+
+    def test_vr_log_reader_captures_current_trace_and_ignores_old_logs(self):
+        import tempfile
+        from System import Environment
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); log = root / "Latest.log"
+            log.write_text("old log should not be forwarded\n", encoding="utf-8")
+            old = time.time() - 600; os.utime(log, (old, old))
+            events = []
+            action = self.Action[self.Dictionary[self.String, self.Object]](lambda value: events.append({str(key): str(value[key]) for key in value.Keys}))
+            reader = self.GameDiagnostics(self.Array[self.String]([str(log)]), action, self.DateTime.UtcNow)
+            reader.Poll()
+            with log.open("a", encoding="utf-8") as output:
+                output.write("[17:56] AN ERROR HAS OCCURED AND BEEN SENT TO THE DEVELOPER. Trace ID: -826143806_639385065486252530_0 token=hidden\n")
+                output.write("[17:56] INFO ready\n")
+                output.write("[17:56] INFO ready\n")
+            reader.Poll(); reader.Stop()
+            self.assertTrue(any(event.get("trace_id") == "-826143806_639385065486252530_0" and event.get("level") == "error" for event in events))
+            self.assertFalse(any("old log" in event.get("message", "") for event in events))
+            self.assertFalse(any("hidden" in event.get("message", "") for event in events))
+            self.assertEqual(sum("INFO ready" in event.get("message", "") for event in events), 1)
+
+    def test_vr_log_reader_tails_current_startup_and_detects_rotation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "Latest.log"
+            log.write_text("startup before mod initialized\n", encoding="utf-8")
+            events = []
+            action = self.Action[self.Dictionary[self.String, self.Object]](lambda value: events.append({str(key): str(value[key]) for key in value.Keys}))
+            reader = self.GameDiagnostics(self.Array[self.String]([str(log)]), action, self.DateTime.UtcNow.AddMinutes(-1))
+            reader.Poll()
+            self.assertTrue(any("startup before mod" in event.get("message", "") for event in events))
+            events.clear(); log.write_text("new run after rotation\n", encoding="utf-8")
+            reader.Poll(); reader.Stop()
+            self.assertTrue(any("new run" in event.get("message", "") for event in events))
+
+    def test_vr_diagnostics_sanitize_without_losing_trace(self):
+        text = r"C:\Users\Jay\Reave\Player.log token=secret https://example.test/private?key=hidden 203.0.113.4 @here Trace ID: -826143806_639385065486252530_0"
+        result = self.GameDiagnostics.Sanitize(text)
+        self.assertIn(r"C:\Users\<user>\Reave\Player.log", result)
+        self.assertIn("token=[REDACTED]", result)
+        self.assertIn("https://example.test/[path-redacted]", result)
+        self.assertIn("[IP]", result)
+        self.assertIn("@ here", result)
+        self.assertIn("-826143806_639385065486252530_0", result)
+        self.assertNotIn("secret", result)
+        self.assertNotIn("hidden", result)
+        self.assertNotIn("hidden", self.GameDiagnostics.Sanitize('REAVE_EVENTS_TOKEN=hidden {"token":"hidden"}'))
 
     def test_json_and_proof(self):
         value = self.Json.ParseObject('{"name":"A\\nB","n":1.5,"ok":true}')

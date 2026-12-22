@@ -41,6 +41,7 @@ class EventTests(unittest.TestCase):
         self.assertIn("127.0.0.1", sanitize("relay 127.0.0.1:7777"))
         self.assertIn("::1", sanitize("loopback ::1"))
         self.assertIn("[IPv6]", sanitize("remote 2001:db8::1"))
+        self.assertNotIn("hidden", sanitize('REAVE_EVENTS_TOKEN=hidden {"token":"hidden"}'))
 
     def test_validation_is_whitelisted(self):
         event = validate_event({"type": "online", "source": "relay", "online": 2, "max_players": 16,
@@ -88,6 +89,10 @@ if importlib.util.find_spec("discord"):
             self.edits.append(kwargs)
             if "topic" in kwargs:
                 self.topic = kwargs["topic"]
+
+        async def history(self, limit=20):
+            if False:
+                yield None
 
     class FakeCategory:
         def __init__(self, name):
@@ -288,6 +293,49 @@ if importlib.util.find_spec("discord"):
             errors = next(channel for channel in category.text_channels if channel_slug(channel.name) == "errors")
             self.assertEqual(len(game.sent), 1)
             self.assertEqual(len(errors.sent), 1)
+
+        async def test_missing_channels_are_reported_and_flushed_after_setup(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            guild = FakeGuild()
+            self.assertEqual(len(instance.channel_status(guild)), 7)
+            event = validate_event({"type": "game_log", "source": "game", "message": "Trace ID: -826143806_639385065486252530_0"})
+            await instance.publish(guild, event)
+            await instance.publish(guild, validate_event({"type": "online", "source": "relay", "online": 2}))
+            self.assertEqual(len(instance.pending_events[guild.id]), 1)
+            await instance.update_setup(guild, FakeUser())
+            category = guild.categories[0]
+            game = next(channel for channel in category.text_channels if channel_slug(channel.name) == "game-logs")
+            online = next(channel for channel in category.text_channels if channel_slug(channel.name) == "online-status")
+            self.assertEqual(len(game.sent), 1)
+            self.assertIn("-826143806_639385065486252530_0", game.sent[0]["embed"].description)
+            self.assertEqual(len(online.sent), 1)
+            self.assertEqual(instance.channel_status(guild), [])
+            self.assertEqual(instance.pending_events.get(guild.id, []), [])
+
+        async def test_loopback_receiver_needs_no_token_and_reports_missing_channels(self):
+            class FakeBot:
+                def __init__(self):
+                    self.events = []
+                def is_ready(self):
+                    return True
+                def target_guild(self):
+                    return SimpleNamespace(id=123)
+                def channel_status(self, guild, keys=None):
+                    return ["game-logs"] if keys is not None else ["game-logs", "errors"]
+                def enqueue(self, event):
+                    self.events.append(event); return True
+            receiver = EventHTTP(FakeBot(), "")
+            app = web.Application(); app.router.add_post("/events", receiver.events); app.router.add_get("/health", receiver.health)
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post("/events", json={"type": "game_log", "message": "test"})
+                self.assertEqual(response.status, 202)
+                self.assertEqual((await response.json())["missing_channels"], ["game-logs"])
+                response = await client.get("/health")
+                self.assertEqual(response.status, 200)
+                self.assertFalse((await response.json())["private_channels_ready"])
+            with self.assertRaisesRegex(ValueError, "REAVE_EVENTS_TOKEN"):
+                await EventHTTP(FakeBot(), "", "0.0.0.0").start()
 
         async def test_http_receiver_authenticates_and_validates(self):
             class FakeBot:

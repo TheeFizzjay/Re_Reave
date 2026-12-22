@@ -11,9 +11,9 @@ from aiohttp import web
 from discord import app_commands
 
 try:
-    from .events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, sanitize, validate_event
+    from .events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
 except ImportError:
-    from events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, sanitize, validate_event
+    from events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
 
 EMBER = discord.Colour(0xB3261E)
 LEAD, TEAM, MOD = "👑 Revival Lead", "⚒️ Restoration Team", "🛡️ Warden"
@@ -249,6 +249,8 @@ class EventHTTP:
         self.runner = None
 
     async def start(self):
+        if not self.token and not loopback_host(self.host):
+            raise ValueError("REAVE_EVENTS_TOKEN is required when binding the event receiver outside loopback")
         app = web.Application(client_max_size=64 * 1024)
         app.router.add_get("/health", self.health)
         app.router.add_post("/events", self.events)
@@ -261,12 +263,22 @@ class EventHTTP:
             await self.runner.cleanup()
 
     async def health(self, request):
-        return web.json_response({"ok": True, "bot_ready": self.bot.is_ready()})
+        ready = self.bot.is_ready()
+        guild = self.bot.target_guild() if ready else None
+        missing = self.bot.channel_status(guild) if guild is not None and hasattr(self.bot, "channel_status") else None
+        return web.json_response({"ok": ready and guild is not None, "bot_ready": ready, "guild_id": guild.id if guild is not None and hasattr(guild, "id") else None,
+                                  "private_channels_ready": not missing if missing is not None else None,
+                                  "missing_channels": missing if missing is not None else [],
+                                  "setup": "Run !setupupdate or /setupupdate in Discord." if missing else None,
+                                  "error": "Set REAVE_DISCORD_GUILD_ID when the bot is in multiple servers or verify the configured ID." if ready and guild is None else None}, status=200 if ready and guild is not None else 503)
 
     async def events(self, request):
         authorization = request.headers.get("Authorization", "")
-        expected = "Bearer " + self.token
-        if not self.token or not hmac.compare_digest(authorization.encode("utf-8"), expected.encode("utf-8")):
+        if self.token:
+            expected = "Bearer " + self.token
+            if not hmac.compare_digest(authorization.encode("utf-8"), expected.encode("utf-8")):
+                return web.json_response({"error": "unauthorized"}, status=401)
+        elif not loopback_host(request.remote):
             return web.json_response({"error": "unauthorized"}, status=401)
         try:
             payload = await request.json()
@@ -275,11 +287,16 @@ class EventHTTP:
             return web.json_response({"error": "invalid event"}, status=400)
         if not self.bot.is_ready():
             return web.json_response({"error": "bot not ready"}, status=503)
-        if self.bot.target_guild() is None:
+        guild = self.bot.target_guild()
+        if guild is None:
             return web.json_response({"error": "set REAVE_DISCORD_GUILD_ID when the bot is in multiple servers"}, status=409)
         if not self.bot.enqueue(event):
             return web.json_response({"error": "event queue full"}, status=503)
-        return web.json_response({"ok": True}, status=202)
+        missing = self.bot.channel_status(guild, event_channels(event)) if hasattr(self.bot, "channel_status") else []
+        if missing:
+            return web.json_response({"ok": True, "delivery": "queued; private Discord channels are missing", "missing_channels": missing,
+                                      "setup": "Run !setupupdate or /setupupdate in Discord."}, status=202)
+        return web.json_response({"ok": True, "delivery": "queued for Discord"}, status=202)
 
 
 class Bot(discord.Client):
@@ -296,12 +313,14 @@ class Bot(discord.Client):
         self.latest_online = {}
         self.online_messages = {}
         self.warned_channels = set()
+        self.pending_events = {}
 
     async def setup_hook(self):
         for view in (Oath, RoleMenu, Apply, Ticket, CloseTicket):
             self.add_view(view())
         token = os.environ.get("REAVE_EVENTS_TOKEN", "")
-        if token:
+        enabled = os.environ.get("REAVE_EVENTS_ENABLED", "1").strip().casefold() not in {"0", "false", "no", "off"}
+        if enabled:
             host = os.environ.get("REAVE_EVENTS_HOST", "127.0.0.1")
             try:
                 port = int(os.environ.get("REAVE_EVENTS_PORT", "8787"))
@@ -330,7 +349,11 @@ class Bot(discord.Client):
                                        scopes=("bot", "applications.commands"))
         print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, or !setupupdate (or /setupupdate) for existing channels.")
         if self.event_http:
-            print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events")
+            mode = "bearer token" if self.event_http.token else "loopback only; no token required"
+            print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events ({mode})")
+            print(f"Event health: http://{self.event_http.host}:{self.event_http.port}/health; run !setupupdate or /setupupdate for private log channels.")
+        else:
+            print("Discord event receiver is disabled or failed to start; relay/game logs cannot arrive.")
         for guild in self.guilds:
             await self.publish_local(guild, {"type": "bot_log", "source": "discord-bot", "message": "Discord bot online."})
 
@@ -375,8 +398,9 @@ class Bot(discord.Client):
                     lead = discord.utils.get(guild.roles, name=LEAD)
                     if lead is not None:
                         await user.add_roles(lead)
+                await self.flush_pending(guild)
                 await self.publish_local(guild, {"type": "bot_log", "source": "discord-bot",
-                    "message": f"Developer log setup updated by {user.display_name}."})
+                "message": f"Developer log setup updated by {user.display_name}."})
             except discord.Forbidden:
                 return "Missing permissions. Give the bot Administrator and place its role above the Revival roles."
             except discord.HTTPException as error:
@@ -388,6 +412,14 @@ class Bot(discord.Client):
         if configured.isdigit():
             return self.get_guild(int(configured))
         return self.guilds[0] if len(self.guilds) == 1 else None
+
+    @staticmethod
+    def channel_status(guild, keys=None):
+        keys = tuple(keys) if keys is not None else tuple(CHANNEL_NAMES)
+        category = find_category(guild, LOG_CATEGORY)
+        if category is None:
+            return list(keys)
+        return [key for key in keys if find_text(category.text_channels, CHANNEL_NAMES[key]) is None]
 
     def enqueue(self, event):
         if self.event_queue.full():
@@ -413,18 +445,44 @@ class Bot(discord.Client):
         except (discord.HTTPException, ValueError) as error:
             logging.warning("Could not publish bot event: %s", sanitize(str(error)))
 
-    async def publish(self, guild, event):
+    def cache_pending(self, guild, event, keys):
+        if not keys or event["type"] == "online":
+            return
+        pending = self.pending_events.setdefault(guild.id, [])
+        if len(pending) >= 100:
+            pending.pop(0)
+        pending.append((event, tuple(keys)))
+
+    async def flush_pending(self, guild):
+        pending = self.pending_events.pop(guild.id, [])
+        for index, (event, keys) in enumerate(pending):
+            try:
+                await self.publish(guild, event, keys)
+            except discord.HTTPException as error:
+                for remaining_event, remaining_keys in pending[index:]:
+                    self.cache_pending(guild, remaining_event, remaining_keys)
+                logging.warning("Could not flush queued events for guild %s: %s", guild.id, sanitize(str(error)))
+                break
+        latest = self.latest_online.get(guild.id)
+        if latest is not None:
+            await self.publish(guild, latest, ("online-status",))
+
+    async def publish(self, guild, event, keys=None):
         if event["type"] == "online":
             self.latest_online[guild.id] = event
+        keys = tuple(keys) if keys is not None else event_channels(event)
         category = find_category(guild, LOG_CATEGORY)
         if category is None:
+            self.cache_pending(guild, event, keys)
             if guild.id not in self.warned_channels:
                 self.warned_channels.add(guild.id)
-                logging.warning("Run !setupupdate or /setupupdate in guild %s to create the private log channels", guild.id)
+                logging.warning("Run !setupupdate or /setupupdate in guild %s to create the private log channels; events are queued", guild.id)
             return
-        for key in event_channels(event):
+        missing = []
+        for key in keys:
             channel = find_text(category.text_channels, CHANNEL_NAMES[key])
             if channel is None:
+                missing.append(key)
                 if (guild.id, key) not in self.warned_channels:
                     self.warned_channels.add((guild.id, key))
                     logging.warning("Missing private log channel %s; run !setupupdate or /setupupdate", key)
@@ -433,6 +491,8 @@ class Bot(discord.Client):
                 await self.publish_online(guild, channel, event)
             else:
                 await self.publish_message(channel, event)
+        if missing:
+            self.cache_pending(guild, event, missing)
 
     async def publish_message(self, channel, event):
         title, description = event_display(event)
@@ -506,6 +566,7 @@ async def make(interaction: discord.Interaction):
                         else:
                             await channel.send(embed=embed)
             await ensure_log_channels(guild)
+            await bot.flush_pending(guild)
         except discord.Forbidden:
             return await interaction.followup.send("Missing permissions. Give the bot Administrator, then run /make again.", ephemeral=True)
         except discord.HTTPException as error:
@@ -532,7 +593,7 @@ async def online(interaction: discord.Interaction):
         return await interaction.response.send_message("Developers only.", ephemeral=True)
     event = bot.latest_online.get(interaction.guild.id)
     if event is None:
-        return await interaction.response.send_message("No relay snapshot yet. Start the relay with REAVE_EVENTS_TOKEN configured.", ephemeral=True)
+        return await interaction.response.send_message("No relay snapshot yet. Start the relay and check the bot event receiver at /health; for remote senders configure matching REAVE_EVENTS_TOKEN values.", ephemeral=True)
     title, description = event_display(event)
     await interaction.response.send_message(embed=discord.Embed(title=title, description=description, colour=discord.Colour.green()), ephemeral=True)
 

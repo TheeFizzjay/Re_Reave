@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import itertools
 import json
 import logging
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 PROTOCOL = 1
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_PORT = 7777
 MAX_LINE = 4096
 ROOM_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -33,31 +34,50 @@ EVENT_LOG = logging.getLogger("reave.community.events")
 DEFAULT_EVENTS_URL = "http://127.0.0.1:8787/events"
 
 
+def loopback_url(url: str) -> bool:
+    try:
+        host = urllib.parse.urlparse(url).hostname
+        if host and host.rstrip(".") == "localhost":
+            return True
+        address = ipaddress.ip_address(host)
+        return address.is_loopback or (getattr(address, "ipv4_mapped", None) is not None and address.ipv4_mapped.is_loopback)
+    except (TypeError, ValueError):
+        return False
+
+
 def safe_event_text(value: Any, maximum: int = 2000) -> str:
     text = str(value or "").replace("\x00", "")
     text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\/:]+", r"\1<user>", text)
-    text = re.sub(r"(?i)\b(token|password|secret|proof|authorization|cookie|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)(/home/)[^/\s:]+", r"\1<user>", text)
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    text = re.sub(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\bhttps?://[^\s<>\"']+", lambda match: match.group(0).split("://", 1)[0] + "://" + match.group(0).split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1] + "/[path-redacted]", text)
     text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", lambda match: match.group(0) if match.group(0) in {"127.0.0.1", "0.0.0.0"} else "[IP]", text)
-    return text.replace("@everyone", "@ everyone").replace("@here", "@ here")[:maximum]
+    text = re.sub(r"(?<![\w:])(?:(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}|[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?![\w:])", lambda match: match.group(0) if match.group(0) in {"::1", "::"} else "[IPv6]", text, flags=re.I)
+    return text.replace("@everyone", "@ everyone").replace("@here", "@ here").replace("```", "` ` `")[:maximum]
 
 
 class EventSink:
     """Optional, bounded HTTP forwarding to the bot. Never sends the relay token."""
 
-    def __init__(self, url: str = DEFAULT_EVENTS_URL, token: str = ""):
+    def __init__(self, url: str = DEFAULT_EVENTS_URL, token: str = "", enabled: Optional[bool] = None):
         self.url = url
         self.token = token
-        self.enabled = bool(token)
+        self.enabled = (bool(token) or loopback_url(url)) if enabled is None else enabled
         if self.enabled:
             parsed = urllib.parse.urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError("Discord event URL must be an http:// or https:// URL")
-            if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            if not token and not loopback_url(url):
+                self.enabled = False
+                EVENT_LOG.warning("Discord events disabled: remote event URLs require REAVE_EVENTS_TOKEN")
+            elif parsed.scheme == "http" and not loopback_url(url):
                 EVENT_LOG.warning("Discord event token will be sent over plain HTTP; use HTTPS or a trusted VPN")
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self.worker: Optional[asyncio.Task] = None
-        self.warned = False
+        self.warned_delivery = False
+        self.warned_queue = False
+        self.warned_channels = False
 
     def emit(self, event: dict[str, Any]) -> None:
         if not self.enabled:
@@ -65,8 +85,8 @@ class EventSink:
         if "message" in event:
             event = {**event, "message": safe_event_text(event["message"])}
         if self.queue.full():
-            if not self.warned:
-                self.warned = True
+            if not self.warned_queue:
+                self.warned_queue = True
                 EVENT_LOG.warning("Discord event queue is full; new events are being dropped")
             return
         self.queue.put_nowait(event)
@@ -97,9 +117,9 @@ class EventSink:
                         await asyncio.to_thread(self.post, event)
                         break
                     except (OSError, urllib.error.URLError) as error:
-                        if attempt == 1 and not self.warned:
-                            self.warned = True
-                            EVENT_LOG.warning("Discord event receiver unavailable: %s", safe_event_text(error))
+                        if attempt == 1 and not self.warned_delivery:
+                            self.warned_delivery = True
+                            EVENT_LOG.warning("Discord event delivery failed: %s", self.failure_detail(error))
                         if attempt == 0:
                             await asyncio.sleep(0.25)
             finally:
@@ -107,12 +127,37 @@ class EventSink:
 
     def post(self, event: dict[str, Any]) -> None:
         data = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        request = urllib.request.Request(self.url, data=data, method="POST", headers={
-            "Authorization": "Bearer " + self.token, "Content-Type": "application/json", "User-Agent": "ReaveCommunity-Relay/1.2",
-        })
+        headers = {"Content-Type": "application/json", "User-Agent": "ReaveCommunity-Relay/1.3"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        request = urllib.request.Request(self.url, data=data, method="POST", headers=headers)
         with urllib.request.urlopen(request, timeout=3) as response:
             if response.status not in (200, 202):
                 raise OSError("unexpected event receiver status " + str(response.status))
+            try:
+                result = json.loads(response.read(4096).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return
+            if isinstance(result, dict) and isinstance(result.get("missing_channels"), list) and result["missing_channels"] and not self.warned_channels:
+                self.warned_channels = True
+                EVENT_LOG.warning("Discord accepted events, but private channels are missing; run !setupupdate or /setupupdate in Discord. Missing: %s", ", ".join(str(item) for item in result["missing_channels"]))
+
+    @staticmethod
+    def failure_detail(error):
+        if isinstance(error, urllib.error.HTTPError):
+            try:
+                body = json.loads(error.read(4096).decode("utf-8"))
+                detail = body.get("error") if isinstance(body, dict) else None
+            except (UnicodeDecodeError, ValueError, OSError):
+                detail = None
+            if error.code == 401:
+                detail = "401 unauthorized; if the bot uses REAVE_EVENTS_TOKEN, set the same value on the relay"
+            elif error.code == 409:
+                detail = detail or "409; set REAVE_DISCORD_GUILD_ID when the bot is in multiple servers"
+            elif error.code == 503:
+                detail = detail or "503; Discord bot is not ready or its event queue is full"
+            return safe_event_text(detail or str(error))
+        return safe_event_text(error)
 
 
 class EventLogHandler(logging.Handler):
@@ -217,6 +262,8 @@ class Peer:
     pose_count: int = 0
     message_window: float = field(default_factory=time.monotonic)
     message_count: int = 0
+    event_window: float = field(default_factory=time.monotonic)
+    event_count: int = 0
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def public(self) -> dict[str, Any]:
@@ -229,6 +276,13 @@ class Peer:
 
     def rate_limit(self, kind: str) -> None:
         now = time.monotonic()
+        if kind == "event":
+            if now - self.event_window >= 10:
+                self.event_window, self.event_count = now, 0
+            self.event_count += 1
+            if self.event_count > 15:
+                raise ProtocolError("event_rate_limit")
+            return
         if kind == "pose":
             if now - self.pose_window >= 1:
                 self.pose_window, self.pose_count = now, 0
@@ -261,7 +315,7 @@ class CommunityServer:
         self.max_players = max_players
         self.token = token
         self.timeout = timeout
-        self.events = events if events is not None else EventSink()
+        self.events = events if events is not None else EventSink(enabled=False)
         self.online_interval = online_interval
         self.online_task: Optional[asyncio.Task] = None
         self.peers: dict[int, Peer] = {}
@@ -317,7 +371,7 @@ class CommunityServer:
         peer.name, peer.room, peer.joined = name, room, True
         peers = [p.public() for p in self.peers.values() if p.joined and p.room == room and p.identifier != peer.identifier]
         await self.send(peer, {"type": "welcome", "id": peer.identifier, "room": room,
-                               "max_players": self.max_players, "players": peers})
+                               "max_players": self.max_players, "players": peers, "events": bool(self.events.enabled)})
         await self.broadcast(room, {"type": "joined", "player": peer.public()}, exclude=peer.identifier)
         self.events.emit({"type": "join", "source": "relay", "name": name, "room": room,
                           "player_id": peer.identifier, "online": len([p for p in self.peers.values() if p.joined])})
@@ -342,6 +396,35 @@ class CommunityServer:
         await self.broadcast(peer.room, {"type": "pose", "id": peer.identifier, "name": peer.name,
                                          "scene": scene, **peer.pose}, exclude=peer.identifier)
 
+    def client_event(self, peer: Peer, message: dict[str, Any]) -> None:
+        if not peer.joined:
+            raise ProtocolError("not_joined")
+        try:
+            peer.rate_limit("event")
+        except ProtocolError:
+            if peer.event_count == 16:
+                LOG.warning("Game diagnostics rate limit reached for %s; dropping excess diagnostics, not disconnecting", peer.name)
+            return
+        if not self.events.enabled:
+            return
+        data = message.get("event")
+        if not isinstance(data, dict) or not isinstance(data.get("type"), str) or data["type"] not in {"game_log", "error", "outbound"}:
+            return
+        text = data.get("message")
+        if not isinstance(text, str) or not text.strip():
+            return
+        level = data.get("level", "info")
+        if not isinstance(level, str) or level not in {"info", "warning", "error"}:
+            level = "info"
+        source = data.get("source")
+        event = {"type": data["type"], "source": source if isinstance(source, str) and source in {"game", "client"} else "game",
+                 "level": level, "message": safe_event_text(text, 1600), "name": peer.name,
+                 "room": peer.room, "player_id": peer.identifier}
+        trace = data.get("trace_id")
+        if isinstance(trace, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", trace):
+            event["trace_id"] = trace
+        self.events.emit(event)
+
     async def message(self, peer: Peer, message: dict[str, Any]) -> bool:
         kind = message.get("type")
         if not isinstance(kind, str):
@@ -349,6 +432,9 @@ class CommunityServer:
         peer.last_seen = time.monotonic()
         if kind == "pose":
             await self.pose(peer, message)
+            return True
+        if kind == "event":
+            self.client_event(peer, message)
             return True
         peer.rate_limit(kind)
         if kind == "join":
@@ -489,10 +575,15 @@ def arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 async def main_async(args: argparse.Namespace) -> None:
-    sink = EventSink(args.events_url, os.environ.get("REAVE_EVENTS_TOKEN", ""))
+    event_enabled = os.environ.get("REAVE_EVENTS_ENABLED", "1").strip().casefold() not in {"0", "false", "no", "off"}
+    sink = EventSink(args.events_url, os.environ.get("REAVE_EVENTS_TOKEN", ""), enabled=event_enabled)
     handler = EventLogHandler(sink) if sink.enabled else None
     if handler is not None:
         LOG.addHandler(handler)
+    if sink.enabled:
+        LOG.info("Discord event forwarding: %s (%s); direct VR clients can forward game diagnostics through this relay", args.events_url, "bearer token" if sink.token else "loopback, no token required")
+    else:
+        LOG.warning("Discord event forwarding is disabled; direct VR logs stay local. Set REAVE_EVENTS_ENABLED=1 and a loopback URL, or configure a remote URL and token.")
     server = CommunityServer(args.host, args.port, args.max_players, args.token, args.timeout, sink, args.online_interval)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

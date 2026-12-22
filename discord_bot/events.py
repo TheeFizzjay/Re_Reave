@@ -1,5 +1,6 @@
 """Shared, dependency-free event schema and privacy filters for the Discord bot."""
 
+import ipaddress
 import re
 from datetime import datetime, timezone
 
@@ -22,7 +23,7 @@ LEVELS = {"debug", "info", "warning", "error"}
 
 _WINDOWS_USER = re.compile(r"(?i)([A-Z]:\\Users\\)[^\\/:]+")
 _UNIX_USER = re.compile(r"(?i)(/home/)[^/\s:]+")
-_SECRET = re.compile(r"(?i)\b(token|password|passwd|secret|proof|authorization|cookie|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)")
+_SECRET = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)")
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _URL = re.compile(r"(?i)\bhttps?://[^\s<>\"']+")
 _IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
@@ -32,6 +33,18 @@ _MENTIONS = re.compile(r"@(everyone|here)", re.I)
 
 def channel_slug(name):
     return re.sub(r"[^a-z0-9]+", "-", str(name).casefold()).strip("-")
+
+
+def loopback_host(host):
+    if not host:
+        return False
+    if host.casefold().rstrip(".") == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+        return address.is_loopback or (getattr(address, "ipv4_mapped", None) is not None and address.ipv4_mapped.is_loopback)
+    except ValueError:
+        return False
 
 
 def sanitize(text, maximum=4000):
@@ -68,7 +81,7 @@ def validate_event(payload):
     if not isinstance(payload, dict):
         raise ValueError("event must be a JSON object")
     kind = payload.get("type")
-    if kind not in EVENT_TYPES:
+    if not isinstance(kind, str) or kind not in EVENT_TYPES:
         raise ValueError("unsupported event type")
     event = {"type": kind}
     for key, maximum in (("source", 32), ("name", 64), ("room", 32), ("message", 4000), ("trace_id", 120), ("reason", 120)):
@@ -147,20 +160,22 @@ def event_display(event):
         title = "Community relay stopped"
         description = event.get("message", "The community relay stopped.")
     elif kind == "outbound":
-        title = "Community outbound policy"
-        description = event.get("message", "Community-only outbound policy updated.")
+        title = "Game outbound notice" if event.get("source") in {"game", "client"} else "Community outbound policy"
+        description = event.get("message", "Community outbound policy notice.")
     elif kind == "bot_log":
         title = "Discord bot"
         description = event.get("message", "Discord bot event.")
     else:
-        title = "Game error" if kind == "error" and event.get("source") in {"game", "launcher"} else "Community event"
+        title = "Game error" if kind == "error" and event.get("source") in {"game", "launcher", "client"} else "Community event"
         if kind == "error":
             title = "Relay error" if event.get("source") == "relay" else title
         elif kind == "game_log":
-            title = "Game log"
+            title = "Game error" if event.get("level") == "error" else "Game log"
         elif kind == "server_log":
             title = "Relay log"
         description = event.get("message", "No details provided.")
     if event.get("trace_id"):
         description += f"\nTrace ID: `{event['trace_id']}`"
+    if event.get("name") and kind in {"game_log", "error", "outbound"}:
+        description += f"\nPlayer: {event['name']}" + (f" • room `{event['room']}`" if event.get("room") else "")
     return title, description[:3500]

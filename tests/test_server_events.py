@@ -32,6 +32,43 @@ class CaptureSink:
 
 
 class ServerEventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_client_diagnostics_are_whitelisted_and_peer_bound(self):
+        sink = CaptureSink()
+        server = CommunityServer(host="127.0.0.1", port=0, events=sink, online_interval=0)
+        await server.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        await reader.readline()
+        writer.write(encode({"type": "join", "protocol": PROTOCOL, "name": "Jay", "room": "lobby"})); await writer.drain()
+        self.assertTrue(json.loads(await reader.readline())["events"])
+        writer.write(encode({"type": "event", "event": {"type": "game_log", "source": "client", "level": "error", "message": "Trace ID: -826143806_639385065486252530_0 token=hidden", "trace_id": "-826143806_639385065486252530_0", "name": "spoof", "room": "wrong", "player_id": 999}})); await writer.drain()
+        writer.write(encode({"type": "event", "event": {"type": "online", "online": 99}})); await writer.drain()
+        writer.write(encode({"type": "event", "event": {"type": [], "message": "invalid"}})); await writer.drain()
+        writer.write(encode({"type": "ping"})); await writer.drain()
+        self.assertEqual(json.loads(await reader.readline())["type"], "pong")
+        events = [event for event in sink.events if event["type"] == "game_log"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["name"], events[0]["room"], events[0]["player_id"]), ("Jay", "lobby", 1))
+        self.assertEqual(events[0]["trace_id"], "-826143806_639385065486252530_0")
+        self.assertNotIn("hidden", events[0]["message"])
+        self.assertFalse(any(event["type"] == "online" and event["online"] == 99 for event in sink.events))
+        writer.close(); await writer.wait_closed(); await server.close()
+
+    async def test_diagnostic_rate_limit_does_not_disconnect_gameplay(self):
+        sink = CaptureSink()
+        server = CommunityServer(host="127.0.0.1", port=0, events=sink, online_interval=0)
+        await server.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        await reader.readline()
+        writer.write(encode({"type": "join", "protocol": PROTOCOL, "name": "Jay"})); await writer.drain()
+        await reader.readline()
+        with self.assertLogs("reave.community", "WARNING"):
+            for index in range(20):
+                writer.write(encode({"type": "event", "event": {"type": "game_log", "message": "line " + str(index)}}))
+            writer.write(encode({"type": "ping"})); await writer.drain()
+            self.assertEqual(json.loads(await reader.readline())["type"], "pong")
+        self.assertEqual(len([event for event in sink.events if event["type"] == "game_log"]), 15)
+        writer.close(); await writer.wait_closed(); await server.close()
+
     async def test_join_leave_and_online_snapshots(self):
         sink = CaptureSink()
         server = CommunityServer(host="127.0.0.1", port=0, events=sink, online_interval=0)
@@ -74,6 +111,14 @@ class ServerEventTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EventSinkTests(unittest.TestCase):
+    def test_local_events_default_on_remote_requires_token(self):
+        self.assertTrue(EventSink("http://127.0.0.1:8787/events", "").enabled)
+        self.assertTrue(EventSink("http://[::1]:8787/events", "").enabled)
+        with self.assertLogs("reave.community.events", "WARNING"):
+            self.assertFalse(EventSink("https://example.test/events", "", enabled=True).enabled)
+        self.assertTrue(EventSink("https://example.test/events", "secret").enabled)
+        self.assertFalse(EventSink("http://127.0.0.1:8787/events", "", enabled=False).enabled)
+
     def test_http_event_sender_authenticates(self):
         received = []
 

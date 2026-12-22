@@ -30,7 +30,7 @@ If the server has a token, add `proof`: lowercase hex HMAC-SHA256 of `reave-comm
 Server to joining client:
 
 ```json
-{"type":"welcome","id":1,"room":"lobby","max_players":16,"players":[]}
+{"type":"welcome","id":1,"room":"lobby","max_players":16,"players":[],"events":true}
 ```
 
 Server to other clients in the same room:
@@ -54,3 +54,13 @@ Server to other clients in the same room:
 The server also sends `{"type":"left","id":1,"name":"Player"}` on disconnect. `ping`/`pong` use `{"type":"ping"}` and `{"type":"pong"}`. The client can send `{"type":"leave"}` before closing. Errors are `{"type":"error","reason":"bad_token"}` and the server closes the connection. Common reasons: `protocol_mismatch`, `bad_token`, `server_full`, `invalid_name`, `invalid_room`, `invalid_pose`, `rate_limit`, `message_too_large`.
 
 Rooms are isolated on the server. The client optionally hides markers from different Unity scene names (`scene_isolation`, default `true`); it still shows their room roster count. Names are limited to 24 characters; room names are 1–32 ASCII letters, digits, underscores or dashes. No data is persisted.
+
+## Optional client diagnostics (relay v1.1.0+, client v1.3.0+)
+
+The welcome field `events` is an optional backward-compatible capability flag. It is `true` when the relay has Discord event forwarding enabled; older relays omit it. A joined client may send sanitized game diagnostics only when it is true:
+
+```json
+{"type":"event","event":{"type":"game_log","source":"game","level":"error","message":"[Latest.log] example error","trace_id":"-826143806_639385065486252530_0"}}
+```
+
+The inner event type is limited to `game_log`, `error`, or `outbound`; source is limited to `game` or `client`. The relay supplies the authenticated peer name, room and ID; it does not accept client-supplied joins, online snapshots, bot events or arbitrary network packets. Messages are sanitized, bounded and rate-limited to 15 per 10 seconds; excess diagnostics are dropped without disconnecting gameplay. The relay forwards them to the developer-only Discord event receiver if configured. Players do not need a Discord token, HTTP endpoint or Windows Firewall changes.

@@ -16,12 +16,14 @@ namespace ReaveCommunity.Client
         private readonly object gate = new object();
         private readonly object socketGate = new object();
         private readonly Dictionary<int, Peer> peers = new Dictionary<int, Peer>();
+        private readonly Queue<Dictionary<string, object>> diagnostics = new Queue<Dictionary<string, object>>();
+        private readonly Queue<Dictionary<string, object>> urgentDiagnostics = new Queue<Dictionary<string, object>>();
         private readonly ManualResetEvent stopEvent = new ManualResetEvent(false);
         private readonly UTF8Encoding utf8 = new UTF8Encoding(false, true);
         private TcpClient socket;
         private Thread worker;
         private volatile bool running;
-        private bool started;
+        private bool started, diagnosticsWarned;
         private string state = "disabled";
         private string lastError = "";
         private int identifier;
@@ -65,6 +67,44 @@ namespace ReaveCommunity.Client
         public void UpdatePose(Pose pose)
         { if (pose.IsValid()) lock (gate) { latestPose = pose; hasPose = true; } }
 
+        public void QueueDiagnostic(Dictionary<string, object> data)
+        {
+            if (data == null) return;
+            string type = Protocol.GetString(data, "type"); if (type != "game_log" && type != "error" && type != "outbound") return;
+            string message = Protocol.GetString(data, "message"); if (string.IsNullOrWhiteSpace(message)) return;
+            string level = Protocol.GetString(data, "level", "info"); if (level != "warning" && level != "error") level = "info";
+            string source = Protocol.GetString(data, "source", "game"); if (source != "client") source = "game";
+            var value = GameDiagnostics.GameEvent(type, level, message);
+            value["source"] = source;
+            string trace = Protocol.GetString(data, "trace_id"); if (trace.Length > 0) value["trace_id"] = trace.Length > 120 ? trace.Substring(0, 120) : trace;
+            bool urgent = level == "error" || type == "error" || trace.Length > 0, dropped = false;
+            lock (gate)
+            {
+                Queue<Dictionary<string, object>> queue = urgent ? urgentDiagnostics : diagnostics;
+                if (queue.Count >= 32)
+                {
+                    queue.Dequeue();
+                    if (!diagnosticsWarned) { diagnosticsWarned = true; dropped = true; }
+                }
+                queue.Enqueue(value);
+            }
+            if (dropped) warning("Game diagnostics queue is full; older diagnostics were dropped.");
+        }
+
+        private void FlushDiagnostics(NetworkStream stream, ref DateTime last)
+        {
+            if ((DateTime.UtcNow - last).TotalSeconds < 1) return;
+            Dictionary<string, object> value = null;
+            lock (gate)
+            {
+                if (urgentDiagnostics.Count > 0) value = urgentDiagnostics.Dequeue();
+                else if (diagnostics.Count > 0) value = diagnostics.Dequeue();
+            }
+            if (value == null) return;
+            last = DateTime.UtcNow;
+            var message = Protocol.Message("event"); message["event"] = value; Write(stream, message);
+        }
+
         private void Run()
         {
             int failures = 0;
@@ -100,8 +140,8 @@ namespace ReaveCommunity.Client
                 if (!running) return false;
                 var stream = client.GetStream(); stream.WriteTimeout = 5000;
                 var reader = new FrameReader(utf8);
-                DateTime start = DateTime.UtcNow, lastPing = DateTime.UtcNow, lastPose = DateTime.MinValue;
-                bool hello = false;
+                DateTime start = DateTime.UtcNow, lastPing = DateTime.UtcNow, lastPose = DateTime.MinValue, lastDiagnostic = DateTime.MinValue;
+                bool hello = false, events = false;
                 while (running)
                 {
                     string frame = reader.Read(stream, client);
@@ -123,6 +163,7 @@ namespace ReaveCommunity.Client
                         {
                             if (!hello) throw new IOException("welcome before hello");
                             int id = Protocol.GetInt(message, "id"); if (id <= 0) throw new IOException("invalid welcome ID");
+                            object capability; events = message.TryGetValue("events", out capability) && capability is bool && (bool)capability;
                             lock (gate)
                             {
                                 identifier = id; peers.Clear(); object list;
@@ -130,6 +171,11 @@ namespace ReaveCommunity.Client
                             }
                             joined = true; SetState("joined", "");
                             log("Connected to " + settings.Host + ":" + settings.Port + " as #" + id + " in room " + settings.Room + ".");
+                            if (settings.Diagnostics && !string.Equals(Environment.GetEnvironmentVariable("REAVE_LAUNCHER_LOGS"), "1", StringComparison.Ordinal))
+                            {
+                                if (events) log("Game diagnostics: forwarding through the community relay; Discord delivery depends on the bot and private channel setup.");
+                                else warning("Game diagnostics: relay forwarding is unavailable or disabled. Update the relay and check its Discord event receiver; logs remain local.");
+                            }
                         }
                         else if (type == "joined")
                         {
@@ -155,6 +201,7 @@ namespace ReaveCommunity.Client
                     if (!joined && (DateTime.UtcNow - start).TotalSeconds >= 10) throw new TimeoutException("server did not accept the join within 10 seconds");
                     if (joined)
                     {
+                        if (events && settings.Diagnostics) FlushDiagnostics(stream, ref lastDiagnostic);
                         if ((DateTime.UtcNow - lastPing).TotalSeconds >= 8) { Write(stream, Protocol.Message("ping")); lastPing = DateTime.UtcNow; }
                         if ((DateTime.UtcNow - lastPose).TotalMilliseconds >= 1000.0 / settings.SendHz)
                         {

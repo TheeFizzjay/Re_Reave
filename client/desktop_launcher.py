@@ -6,6 +6,7 @@ import base64
 import ctypes
 import hashlib
 import html
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -51,20 +52,36 @@ def redact(text, maximum=4000):
     text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\/:]+", r"\1<user>", text)
     text = re.sub(r"(?i)(/home/)[^/\s:]+", r"\1<user>", text)
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
-    text = re.sub(r"(?i)\b(token|password|passwd|secret|proof|authorization|cookie|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)", r"\1\2[REDACTED]", text)
     text = re.sub(r"(?i)\bhttps?://[^\s<>\"']+", lambda match: match.group(0).split("://", 1)[0] + "://" + match.group(0).split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1] + "/[path-redacted]", text)
     text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", lambda match: match.group(0) if match.group(0) in {"127.0.0.1", "0.0.0.0"} else "[IP]", text)
     text = re.sub(r"(?<![\w:])(?:(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}|[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?![\w:])", lambda match: match.group(0) if match.group(0) in {"::1", "::"} else "[IPv6]", text, flags=re.I)
     return text.replace("@everyone", "@ everyone").replace("@here", "@ here").replace("```", "` ` `")[:maximum]
 
 
+def loopback_url(url):
+    try:
+        host = urllib.parse.urlparse(url).hostname
+        if host and host.rstrip(".") == "localhost":
+            return True
+        address = ipaddress.ip_address(host)
+        return address.is_loopback or (getattr(address, "ipv4_mapped", None) is not None and address.ipv4_mapped.is_loopback)
+    except (TypeError, ValueError):
+        return False
+
+
 class EventSender:
-    def __init__(self, url, token):
+    def __init__(self, url, token, enabled=None):
         self.url, self.token = url, token
-        self.enabled = bool(token)
+        self.enabled = (bool(token) or loopback_url(url)) if enabled is None else enabled
+        if self.enabled and not token and not loopback_url(url):
+            self.enabled = False
+            print("[Reave desktop] Discord events disabled: remote event URLs require REAVE_EVENTS_TOKEN.", file=sys.stderr)
         self.queue = queue.Queue(maxsize=1000)
         self.worker = None
-        self.warned = False
+        self.warned_delivery = False
+        self.warned_queue = False
+        self.warned_channels = False
 
     def start(self):
         if self.enabled:
@@ -80,8 +97,8 @@ class EventSender:
         try:
             self.queue.put_nowait(event)
         except queue.Full:
-            if not self.warned:
-                self.warned = True
+            if not self.warned_queue:
+                self.warned_queue = True
                 print("[Reave desktop] Discord event queue is full; dropping new log events.", file=sys.stderr)
 
     def run(self):
@@ -93,20 +110,45 @@ class EventSender:
             for attempt in range(2):
                 try:
                     data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    request = urllib.request.Request(self.url, data=data, method="POST", headers={
-                        "Authorization": "Bearer " + self.token, "Content-Type": "application/json", "User-Agent": "ReaveCommunity-Launcher/1.2",
-                    })
+                    headers = {"Content-Type": "application/json", "User-Agent": "ReaveCommunity-Launcher/1.3"}
+                    if self.token:
+                        headers["Authorization"] = "Bearer " + self.token
+                    request = urllib.request.Request(self.url, data=data, method="POST", headers=headers)
                     with urllib.request.urlopen(request, timeout=3) as response:
                         if response.status not in (200, 202):
                             raise OSError("unexpected event receiver status " + str(response.status))
+                        try:
+                            result = json.loads(response.read(4096).decode("utf-8"))
+                        except (UnicodeDecodeError, ValueError):
+                            result = {}
+                        if isinstance(result, dict) and isinstance(result.get("missing_channels"), list) and result["missing_channels"] and not self.warned_channels:
+                            self.warned_channels = True
+                            print("[Reave desktop] Discord accepted events, but private channels are missing; run !setupupdate or /setupupdate in Discord. Missing: " + ", ".join(str(item) for item in result["missing_channels"]), file=sys.stderr)
                     break
                 except (OSError, urllib.error.URLError) as error:
-                    if attempt == 1 and not self.warned:
-                        self.warned = True
-                        print("[Reave desktop] Discord event receiver unavailable: " + redact(error), file=sys.stderr)
+                    if attempt == 1 and not self.warned_delivery:
+                        self.warned_delivery = True
+                        print("[Reave desktop] Discord event delivery failed: " + self.failure_detail(error), file=sys.stderr)
                     if attempt == 0:
                         time.sleep(0.25)
             self.queue.task_done()
+
+    @staticmethod
+    def failure_detail(error):
+        if isinstance(error, urllib.error.HTTPError):
+            try:
+                body = json.loads(error.read(4096).decode("utf-8"))
+                detail = body.get("error") if isinstance(body, dict) else None
+            except (UnicodeDecodeError, ValueError, OSError):
+                detail = None
+            if error.code == 401:
+                detail = "401 unauthorized; if the bot uses REAVE_EVENTS_TOKEN, set the same value on the launcher"
+            elif error.code == 409:
+                detail = detail or "409; set REAVE_DISCORD_GUILD_ID when the bot is in multiple servers"
+            elif error.code == 503:
+                detail = detail or "503; Discord bot is not ready or its event queue is full"
+            return redact(detail or str(error))
+        return redact(error)
 
     def close(self):
         if self.worker is None:
@@ -426,7 +468,7 @@ def validate_event_url(url):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise LauncherError("Discord event URL must be an http:// or https:// URL.")
-    if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+    if parsed.scheme == "http" and not loopback_url(url):
         print("[Reave desktop] Warning: event token is sent over plain HTTP to a non-loopback host; use HTTPS or a trusted VPN.", file=sys.stderr)
 
 
@@ -598,10 +640,13 @@ def configuration(directory, explicit=None):
     return path
 
 
-def environment(manifest=None, config=None, flat=False, community_only=True):
+def environment(manifest=None, config=None, flat=False, community_only=True, log_forwarding=True, diagnostics=True):
     result = os.environ.copy()
     result["REAVE_DESKTOP"] = "1"
     result["REAVE_COMMUNITY_ONLY"] = "1" if community_only else "0"
+    result["REAVE_LAUNCHER_LOGS"] = "1" if log_forwarding else "0"
+    if not diagnostics:
+        result["REAVE_DIAGNOSTICS"] = "0"
     if flat:
         for name in ("REAVE_DESKTOP_RUNTIME", "XR_RUNTIME_JSON", "PUPPETXR_CONFIG", "PUPPETXR_RUNTIME_NAME"):
             result.pop(name, None)
@@ -624,10 +669,11 @@ def parser():
     result.add_argument("--flat", action="store_true", help="try Unity's flat-camera fallback without the native simulator")
     result.add_argument("--no-stereo", action="store_true", help="add Unity's -no-stereo-rendering flag (optional troubleshooting)")
     policy = result.add_mutually_exclusive_group()
-    policy.add_argument("--community-only", dest="community_only", action="store_true", help="block Internet for Reave and Unity crash handlers; allow loopback/LAN (default)")
-    policy.add_argument("--allow-internet", dest="community_only", action="store_false", help="remove our firewall rules and explicitly allow original Internet traffic")
-    result.set_defaults(community_only=True)
-    result.add_argument("--setup-firewall", action="store_true", help="install/verify the community-only rules for normal VR; does not launch Reave or download puppetxr")
+    policy.add_argument("--community-only", dest="community_only", action="store_const", const=True, help="explicitly install persistent Windows Firewall rules (developer option; may require Administrator)")
+    policy.add_argument("--allow-internet", dest="community_only", action="store_const", const=False, help="explicitly remove our firewall rules and allow original Internet traffic")
+    policy.add_argument("--no-firewall", dest="community_only", action="store_const", const=None, help="leave Windows Firewall unchanged (default; no Administrator required)")
+    result.set_defaults(community_only=None)
+    result.add_argument("--setup-firewall", action="store_true", help="developer-only: install/verify persistent firewall rules; does not launch Reave or download puppetxr")
     result.add_argument("--remove-firewall", action="store_true", help="remove only the firewall rules created by this launcher")
     result.add_argument("--events-url", default=os.environ.get("REAVE_EVENTS_URL", DEFAULT_EVENTS_URL), help="Discord bot event receiver (default: http://127.0.0.1:8787/events)")
     result.add_argument("--log-file", action="append", default=[], metavar="PATH", help="additional game log file to forward; repeatable")
@@ -640,14 +686,24 @@ def parser():
 def main(argv=None):
     options = parser().parse_args(argv)
     try:
-        if not options.no_log_forwarding and os.environ.get("REAVE_EVENTS_TOKEN"):
-            validate_event_url(options.events_url)
+        forwarding_requested = not options.no_log_forwarding and os.environ.get("REAVE_EVENTS_ENABLED", "1").strip().casefold() not in {"0", "false", "no", "off"}
+        event_enabled = forwarding_requested
+        event_token = os.environ.get("REAVE_EVENTS_TOKEN", "")
+        if event_enabled:
+            try:
+                validate_event_url(options.events_url)
+            except LauncherError as error:
+                print("[Reave desktop] Discord events disabled: " + str(error), file=sys.stderr)
+                event_enabled = False
+        if event_enabled and not event_token and not loopback_url(options.events_url):
+            print("[Reave desktop] Discord events disabled: remote event URLs require REAVE_EVENTS_TOKEN.", file=sys.stderr)
+            event_enabled = False
         game = find_game(options.game)
         directory = runtime_directory(game, options.runtime_dir)
         if options.setup_firewall or options.remove_firewall:
             if options.setup_firewall and options.remove_firewall:
                 raise LauncherError("Choose --setup-firewall or --remove-firewall, not both.")
-            if options.setup_firewall and not options.community_only:
+            if options.setup_firewall and options.community_only is False:
                 raise LauncherError("--setup-firewall cannot be combined with --allow-internet.")
             if game is None:
                 raise LauncherError("Could not find Reave.exe. Use --game PATH.")
@@ -684,7 +740,7 @@ def main(argv=None):
             else:
                 manifest = install(directory, options.archive or os.environ.get("REAVE_RUNTIME_ARCHIVE"))
             config = configuration(directory, options.runtime_config)
-        env = environment(manifest, config, options.flat, options.community_only)
+        env = environment(manifest, config, options.flat, options.community_only is not False, event_enabled, forwarding_requested)
         arguments = list(options.game_args)
         if arguments and arguments[0] == "--":
             arguments.pop(0)
@@ -701,21 +757,27 @@ def main(argv=None):
             print("Command: " + subprocess.list2cmdline(command), flush=True)
             print("REAVE_DESKTOP=" + env["REAVE_DESKTOP"], flush=True)
             print("REAVE_COMMUNITY_ONLY=" + env["REAVE_COMMUNITY_ONLY"], flush=True)
-            print("Discord event forwarding: " + ("disabled" if options.no_log_forwarding or not os.environ.get("REAVE_EVENTS_TOKEN") else options.events_url), flush=True)
+            print("Discord event forwarding: " + (options.events_url if event_enabled else "disabled"), flush=True)
+            print("Windows Firewall: " + ("unchanged (no Administrator required)" if options.community_only is None else "explicitly install/verify" if options.community_only else "explicitly remove our rules"), flush=True)
             if manifest:
                 print("XR_RUNTIME_JSON=" + env["XR_RUNTIME_JSON"], flush=True)
             return 0
         if os.name != "nt":
             raise LauncherError("Reave and its OpenXR runtime are Windows-only; use --dry-run to inspect the launch command.")
-        rules = configure_firewall(game, remove=not options.community_only)
-        sender = EventSender(options.events_url, "" if options.no_log_forwarding else os.environ.get("REAVE_EVENTS_TOKEN", ""))
+        rules = configure_firewall(game, remove=not options.community_only) if options.community_only is not None else None
+        sender = EventSender(options.events_url, event_token, enabled=event_enabled)
         sender.start()
-        if options.community_only:
-            print("Community-only: Internet blocked for Reave and Unity crash handlers; loopback/LAN relay allowed.", flush=True)
-            sender.emit({"type": "outbound", "source": "launcher", "message": "Internet blocked for " + ", ".join(Path(rule["program"]).name for rule in rules) + "; loopback/LAN relay allowed."})
+        print("Discord event forwarding: " + (options.events_url + (" (bearer token)" if event_token else " (loopback; no token required)") if sender.enabled else "disabled"), flush=True)
+        if options.community_only is None:
+            print("Windows Firewall: unchanged by this launch; no Administrator required. Previously installed rules, if any, remain.", flush=True)
+            sender.emit({"type": "outbound", "source": "launcher", "message": "Windows Firewall was not changed; no admin is required. Previously installed rules, if any, remain. This is not a native traffic block claim."})
         else:
-            print("Community firewall rules removed; original Internet traffic is explicitly allowed.", flush=True)
-            sender.emit({"type": "outbound", "source": "launcher", "message": "Community firewall rules removed; original Internet traffic explicitly allowed."})
+            if options.community_only:
+                print("Developer firewall option: outbound Internet rules verified for Reave and Unity crash handlers; loopback/LAN relay allowed.", flush=True)
+                sender.emit({"type": "outbound", "source": "launcher", "message": "Developer explicitly installed/verified outbound Internet rules for " + ", ".join(Path(rule["program"]).name for rule in rules) + "; loopback/LAN relay allowed."})
+            else:
+                print("Community firewall rules removed; original Internet traffic is explicitly allowed.", flush=True)
+                sender.emit({"type": "outbound", "source": "launcher", "message": "Community firewall rules removed; original Internet traffic explicitly allowed."})
         logs = LogForwarder(game, sender, options.log_file)
         logs.start()
         try:

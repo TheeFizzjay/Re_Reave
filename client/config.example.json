@@ -11,5 +11,6 @@
   "scene_isolation": true,
   "show_hud": true,
   "desktop_mode": false,
-  "community_only": true
+  "community_only": true,
+  "diagnostics": true
 }

@@ -45,6 +45,27 @@ class LauncherPrivacyTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn("REAVE_COMMUNITY_ONLY=" + expected, output.getvalue())
 
+    def test_default_launch_never_touches_firewall_or_requires_admin(self):
+        game = Path("Reave.exe")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), patch.object(launcher.os, "name", "nt"), \
+                patch.object(launcher, "find_game", return_value=game), \
+                patch.object(launcher, "configure_firewall", side_effect=AssertionError("default launch changed firewall")), \
+                patch.object(launcher.subprocess, "call", return_value=0) as call:
+            self.assertEqual(launcher.main(["--flat", "--no-log-forwarding"]), 0)
+        self.assertIn("unchanged by this launch; no Administrator required", output.getvalue())
+        self.assertEqual(call.call_args.kwargs["env"]["REAVE_DIAGNOSTICS"], "0")
+        self.assertEqual(call.call_args.kwargs["env"]["REAVE_COMMUNITY_ONLY"], "1")
+
+    def test_explicit_firewall_option_is_opt_in(self):
+        game = Path("Reave.exe")
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(launcher.os, "name", "nt"), \
+                patch.object(launcher, "find_game", return_value=game), \
+                patch.object(launcher, "configure_firewall", return_value=[]) as configure, \
+                patch.object(launcher.subprocess, "call", return_value=0):
+            self.assertEqual(launcher.main(["--flat", "--community-only", "--no-log-forwarding"]), 0)
+        configure.assert_called_once_with(game, remove=False)
+
     def test_firewall_rules_target_game_and_crash_handler_only(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -169,6 +190,40 @@ class LauncherPrivacyTests(unittest.TestCase):
         self.assertIn("https://example.test/[path-redacted]", result)
         self.assertIn("[IP]", result)
         self.assertIn("@ here", result)
+
+    def test_local_events_need_no_token_and_remote_requires_one(self):
+        self.assertTrue(launcher.EventSender("http://127.0.0.1:8787/events", "").enabled)
+        self.assertTrue(launcher.EventSender("http://[::1]:8787/events", "").enabled)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(launcher.EventSender("https://example.test/events", "").enabled)
+        self.assertTrue(launcher.EventSender("https://example.test/events", "secret").enabled)
+        self.assertFalse(launcher.EventSender("http://127.0.0.1:8787/events", "", enabled=False).enabled)
+
+    def test_missing_channels_response_is_actionable(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(202); self.end_headers()
+                self.wfile.write(b'{"ok":true,"missing_channels":["game-logs"]}')
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(output):
+                sender = launcher.EventSender(f"http://127.0.0.1:{server.server_port}/events", "")
+                sender.start(); sender.emit({"type": "game_log", "message": "test"}); sender.close()
+        finally:
+            server.shutdown(); server.server_close(); thread.join(timeout=2)
+        self.assertEqual(received, [None])
+        self.assertIn("!setupupdate", output.getvalue())
+        self.assertIn("game-logs", output.getvalue())
 
     def test_launcher_event_sender_uses_bearer_and_redacts(self):
         received = []
