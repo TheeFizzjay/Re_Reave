@@ -48,12 +48,12 @@ python3 discord_bot/bot.py
 
 | Channel | Contents |
 | --- | --- |
-| `📥・game-logs` | Sanitized MelonLoader/Unity log lines from normal VR through the relay, or from the optional developer launcher |
+| `📥・game-logs` | Sanitized MelonLoader/Unity log lines and warnings from normal VR through the relay, or from the optional developer launcher; known telemetry/RemoteAPI warnings are not game errors |
 | `🖥️・server-logs` | Community relay startup, shutdown and diagnostics |
 | `🚪・joins-leaves` | Successful relay joins and departures, with room and reason |
 | `🟢・online-status` | One edited status message with player count, rooms and names |
-| `🚨・errors` | Relay/game errors and trace IDs |
-| `🌐・outbound` | Community-only firewall policy notices |
+| `🚨・errors` | Relay/game errors and trace IDs; informational XR chatter and known telemetry warnings do not go here |
+| `🌐・outbound` | Community-only policy and game log notices; not proof of network delivery |
 | `🤖・bot-logs` | Bot startup and setup-update notices |
 
 ## Connect the relay and game launcher
@@ -64,7 +64,7 @@ Run the bot and relay on the same PC for the default setup. The receiver starts 
 py -3 server/reave_server.py
 ```
 
-The relay emits joins, leaves, errors, startup/shutdown and an online snapshot every 60 seconds. `--online-interval 0` disables periodic snapshots; joins/leaves still update the status. Normal VR clients (v1.3.0+) send bounded, sanitized current-session `MelonLoader/Latest.log` and Unity `Player.log` diagnostics through their existing relay connection. Players need no Discord token, Python, firewall changes, or administrator privileges. The optional developer launcher forwards new lines and optional `--log-file PATH` files; it does not send old log files. Paths, IPs and tokens are redacted before forwarding and again by the bot.
+The relay emits joins, leaves, errors, startup/shutdown and an online snapshot every 60 seconds. `--online-interval 0` disables periodic snapshots; joins/leaves still update the status. Normal VR clients (v1.3.0+) send bounded, sanitized current-session `MelonLoader/Latest.log` and Unity `Player.log` diagnostics through their existing relay connection; v1.3.1 filters informational XR startup chatter and separates warnings from errors. Players need no Discord token, Python, firewall changes, or administrator privileges. The optional developer launcher forwards new lines and optional `--log-file PATH` files; it does not send old log files. Paths, IPs and tokens are redacted before forwarding and again by the bot.
 
 For a remote setup, set `REAVE_EVENTS_URL` on the relay to the bot receiver URL and set the same `REAVE_EVENTS_TOKEN` on **bot and relay only**. Bind the bot with `REAVE_EVENTS_HOST=0.0.0.0` only behind a trusted VPN or HTTPS reverse proxy; a non-loopback bind without a token is rejected. Plain HTTP outside loopback is not encrypted. The game and relay never need the Discord bot token; players never need the separate event token.
 

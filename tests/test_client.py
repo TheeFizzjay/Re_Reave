@@ -122,14 +122,19 @@ class ClientTests(unittest.TestCase):
             settings = self.Settings(); settings.Host = "127.0.0.1"; settings.Port = port; settings.Name = "VR"; settings.DesktopMode = False; settings.Diagnostics = True
             logs = []
             client = self.CommunityClient(settings, self.Action[self.String](lambda value: logs.append(str(value))), self.Action[self.String](lambda value: logs.append(str(value))))
-            client.Start(); self.wait(lambda: client.Connected)
+            for index in range(40):
+                client.QueueDiagnostic(self.GameDiagnostics.GameEvent("game_log", "info", "routine startup " + str(index)))
             event = self.GameDiagnostics.GameEvent("game_log", "error", "Trace ID: -826143806_639385065486252530_0 token=hidden", "-826143806_639385065486252530_0")
             client.QueueDiagnostic(event)
+            client.Start(); self.wait(lambda: client.Connected)
             self.wait(lambda: any(item[1].get("type") == "game_log" and item[1].get("trace_id") == "-826143806_639385065486252530_0" for item in received))
-            forwarded = next(item for item in received if item[1].get("trace_id") == "-826143806_639385065486252530_0")
+            game_logs = [item for item in received if item[1].get("type") == "game_log"]
+            self.assertEqual(game_logs[0][1].get("trace_id"), "-826143806_639385065486252530_0")
+            forwarded = game_logs[0]
             self.assertIsNone(forwarded[0]); self.assertEqual(forwarded[1]["name"], "VR")
             self.assertNotIn("hidden", forwarded[1]["message"])
             self.assertTrue(any("forwarding through the community relay" in line for line in logs))
+            self.assertFalse(any("queue is full" in line for line in logs))
         finally:
             if client is not None: client.Stop()
             process.terminate(); process.wait(timeout=5); process.stdout.close()
@@ -239,6 +244,96 @@ class ClientTests(unittest.TestCase):
             events.clear(); log.write_text("new run after rotation\n", encoding="utf-8")
             reader.Poll(); reader.Stop()
             self.assertTrue(any("new run" in event.get("message", "") for event in events))
+
+    def test_vr_diagnostics_filter_xr_noise_and_separate_warnings(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "Latest.log"
+            lines = ["[OVRPlugin][INFO] OpenXR initialized for Oculus Quest2"]
+            lines += [f"[OVRPlugin][INFO] Name=XR_TEST_EXTENSION_{index} Version=1" for index in range(100)]
+            lines += ["[OVRPlugin][INFO] - XR_KHR_D3D11_enable", "[OVRPlugin][INFO] XR_EXT_debug_utils: Version=1",
+                      "[OVRPlugin][INFO] XRTextureManager::RequestCreateTexture (texture 123)",
+                      "[OVRPlugin][INFO] IVRDeviceCallback_CreateEyeTextureResources (eye 0)",
+                      "[OVRPlugin][INFO] RenderTexture::Create (texture 456)"]
+            lines += ["[OVRPlugin][INFO] XR session state: FOCUSED",
+                      "[20:13:17.503] startup heartbeat", "[20:13:18.503] startup heartbeat",
+                      "[OVRPlugin][ERROR] curl: (7) Failed to connect to www.facebook.com port 443 (trimSchemaRequest)",
+                      "[OVRPlugin][ERROR] curl: (7) Failed to connect to www.facebook.com port 443 (retry 2)",
+                      "[OVRPlugin][ERROR] curl: (6) Could not resolve config.uca.cloud.unity3d.com",
+                      "[OVRPlugin][INFO] concatenated ready[OVRPlugin][ERROR] curl: (7) Failed cdp.cloud.unity3d.com",
+                      "[OVRPlugin][INFO] XR session state: VISIBLE",
+                      "[17:56] AN ERROR HAS OCCURED AND BEEN SENT TO THE DEVELOPER. Trace ID: -826143806_639385065486252530_0"]
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            events = []
+            action = self.Action[self.Dictionary[self.String, self.Object]](lambda value: events.append({str(key): str(value[key]) for key in value.Keys}))
+            reader = self.GameDiagnostics(self.Array[self.String]([str(log)]), action, self.DateTime.UtcNow.AddMinutes(-1))
+            reader.Poll(); reader.Stop()
+            game = [event for event in events if event.get("type") == "game_log"]
+            self.assertEqual(sum(event.get("level") == "warning" for event in game), 3)
+            self.assertEqual(sum(event.get("level") == "error" for event in game), 1)
+            self.assertEqual(next(event for event in game if event.get("level") == "error")["trace_id"], "-826143806_639385065486252530_0")
+            self.assertTrue(all("XRTextureManager" not in event.get("message", "") and "IVRDeviceCallback" not in event.get("message", "") and "Name=XR_" not in event.get("message", "") and "XR_KHR_D3D11" not in event.get("message", "") and "XR_EXT_debug_utils" not in event.get("message", "") for event in events))
+            self.assertTrue(all("FOCUSED" not in event.get("message", "") and "VISIBLE" not in event.get("message", "") and "concatenated ready" not in event.get("message", "") for event in game if event.get("level") in {"error", "warning"}))
+            self.assertTrue(any("FOCUSED" in event.get("message", "") and event.get("level") == "info" for event in game))
+            self.assertEqual(sum("startup heartbeat" in event.get("message", "") for event in game), 1)
+            self.assertEqual(sum("facebook.com" in event.get("message", "") for event in events if event.get("type") == "outbound"), 1)
+
+    def test_vr_diagnostics_classify_loader_and_genuine_errors(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "Latest.log"
+            log.write_text("[MelonLoader] [WARNING] RemoteAPI is unavailable. Continuing with cached generation settings.\n"
+                           "System.Net.Http.HttpRequestException: first attempt\n"
+                           "   at MelonLoader.InternalUtils.RemoteAPI.Get()\n"
+                           "System.Net.Http.HttpRequestException: second attempt\n"
+                           "System.InvalidOperationException: real game failure\n", encoding="utf-8")
+            events = []
+            action = self.Action[self.Dictionary[self.String, self.Object]](lambda value: events.append({str(key): str(value[key]) for key in value.Keys}))
+            reader = self.GameDiagnostics(self.Array[self.String]([str(log)]), action, self.DateTime.UtcNow.AddMinutes(-1))
+            reader.Poll(); reader.Stop()
+            game = [event for event in events if event.get("type") == "game_log"]
+            self.assertEqual([event.get("level") for event in game], ["warning", "warning", "error"])
+            self.assertTrue(any("first attempt" in event.get("message", "") for event in game))
+            self.assertFalse(any("second attempt" in event.get("message", "") or "at MelonLoader" in event.get("message", "") for event in game))
+            self.assertTrue(any("real game failure" in event.get("message", "") and event.get("level") == "error" for event in game))
+            self.assertEqual(self.GameDiagnostics.Classify("[OVRPlugin][ERROR] XR_ERROR_FORM_FACTOR_UNAVAILABLE"), "error")
+            self.assertEqual(self.GameDiagnostics.Classify("[OVRPlugin][ERROR] curl: (7) Failed to connect to www.facebook.com port 443"), "warning")
+            self.assertEqual(self.GameDiagnostics.Classify("Trace ID: unavailable"), "info")
+
+    def test_vr_log_reader_keeps_trace_in_long_unterminated_lines(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "Latest.log"; log.write_bytes(b"")
+            events = []
+            action = self.Action[self.Dictionary[self.String, self.Object]](lambda value: events.append({str(key): str(value[key]) for key in value.Keys}))
+            reader = self.GameDiagnostics(self.Array[self.String]([str(log)]), action, self.DateTime.UtcNow.AddMinutes(-1))
+            reader.Poll()
+            with log.open("ab") as output:
+                output.write(b"x" * 430 + b" Trace ID: -111111111_639385065486252530_0 " + b"x" * 70000 + b" Trace ID: -826143806_639385065486252530_0")
+            for _ in range(4): reader.Poll()
+            reader.Stop()
+            self.assertTrue(any(event.get("trace_id") == "-111111111_639385065486252530_0" and event.get("level") == "error" for event in events))
+            self.assertTrue(any(event.get("trace_id") == "-826143806_639385065486252530_0" and event.get("level") == "error" for event in events))
+            backfill = Path(directory) / "Player.log"
+            backfill.write_bytes(b"x" * 70000 + b" Trace ID: -222222222_639385065486252530_0")
+            events.clear()
+            reader = self.GameDiagnostics(self.Array[self.String]([str(backfill)]), action, self.DateTime.UtcNow.AddMinutes(-1))
+            reader.Poll(); reader.Poll(); reader.Stop()
+            self.assertTrue(any(event.get("trace_id") == "-222222222_639385065486252530_0" and event.get("level") == "error" for event in events))
+
+    def test_vr_log_reader_preserves_utf8_across_reads(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "Latest.log"; log.write_bytes(b"")
+            events = []
+            action = self.Action[self.Dictionary[self.String, self.Object]](lambda value: events.append({str(key): str(value[key]) for key in value.Keys}))
+            reader = self.GameDiagnostics(self.Array[self.String]([str(log)]), action, self.DateTime.UtcNow.AddMinutes(-1))
+            reader.Poll()
+            with log.open("ab") as output: output.write(b"x" * 32766 + b"\n\xe2")
+            reader.Poll()
+            with log.open("ab") as output: output.write(b"\x82\xac ready\n")
+            reader.Poll(); reader.Stop()
+            self.assertTrue(any("€ ready" in event.get("message", "") and "�" not in event.get("message", "") for event in events))
 
     def test_vr_diagnostics_sanitize_without_losing_trace(self):
         text = r"C:\Users\Jay\Reave\Player.log token=secret https://example.test/private?key=hidden 203.0.113.4 @here Trace ID: -826143806_639385065486252530_0"

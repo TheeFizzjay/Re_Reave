@@ -167,6 +167,54 @@ class LauncherPrivacyTests(unittest.TestCase):
             forwarder.flush()
             self.assertTrue(any(event["type"] == "outbound" and "example.test" in event["message"] for event in sender.events))
 
+    def test_game_log_forwarding_filters_xr_noise_and_classifies_warnings(self):
+        sender = CaptureSender()
+        forwarder = launcher.LogForwarder(Path("Reave.exe"), sender)
+        for index in range(100):
+            forwarder.add(f"[OVRPlugin][INFO] Name=XR_TEST_EXTENSION_{index} Version=1", "Latest.log")
+        forwarder.add("[OVRPlugin][INFO] - XR_KHR_D3D11_enable", "Latest.log")
+        forwarder.add("[OVRPlugin][INFO] XR_EXT_debug_utils: Version=1", "Latest.log")
+        forwarder.add("[OVRPlugin][INFO] XRTextureManager::RequestCreateTexture (texture 123)", "Latest.log")
+        forwarder.add("[OVRPlugin][INFO] IVRDeviceCallback_CreateEyeTextureResources (eye 0)", "Latest.log")
+        forwarder.add("[OVRPlugin][INFO] XR session state: FOCUSED", "Latest.log")
+        forwarder.add("[20:13:17.503] startup heartbeat", "Latest.log")
+        forwarder.add("[20:13:18.503] startup heartbeat", "Latest.log")
+        forwarder.add("[OVRPlugin][ERROR] curl: (7) Failed to connect to www.facebook.com port 443 (trimSchemaRequest)", "Latest.log")
+        forwarder.add("[OVRPlugin][ERROR] curl: (7) Failed to connect to www.facebook.com port 443 (retry 2)", "Latest.log")
+        forwarder.add_raw(b"[OVRPlugin][INFO] concatenated ready[OVRPlugin][ERROR] curl: (7) Failed cdp.cloud.unity3d.com", "Latest.log")
+        forwarder.add("[OVRPlugin][INFO] XR session state: VISIBLE", "Latest.log")
+        forwarder.add("[17:56] AN ERROR HAS OCCURED AND BEEN SENT TO THE DEVELOPER. Trace ID: -826143806_639385065486252530_0", "Latest.log")
+        forwarder.flush()
+        warnings = [event for event in sender.events if event.get("level") == "warning"]
+        errors = [event for event in sender.events if event.get("type") == "error"]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("facebook.com", warnings[0]["message"])
+        self.assertNotIn("FOCUSED", warnings[0]["message"])
+        self.assertNotIn("concatenated ready", warnings[1]["message"])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["trace_id"], "-826143806_639385065486252530_0")
+        self.assertFalse(any("Name=XR_" in event.get("message", "") or "XRTextureManager" in event.get("message", "") or "IVRDeviceCallback" in event.get("message", "") or "XR_KHR_D3D11" in event.get("message", "") or "XR_EXT_debug_utils" in event.get("message", "") for event in sender.events))
+        self.assertEqual(sum("facebook.com" in event.get("message", "") for event in sender.events if event.get("type") == "outbound"), 1)
+        self.assertTrue(any("FOCUSED" in event.get("message", "") and event.get("level") == "info" for event in sender.events))
+        self.assertEqual(sum("startup heartbeat" in event.get("message", "") for event in sender.events), 1)
+
+    def test_game_log_forwarding_suppresses_repeated_loader_stack(self):
+        sender = CaptureSender()
+        forwarder = launcher.LogForwarder(Path("Reave.exe"), sender)
+        forwarder.add("[MelonLoader] [WARNING] RemoteAPI is unavailable. Continuing with cached generation settings.", "Latest.log")
+        forwarder.add("System.Net.Http.HttpRequestException: first attempt", "Latest.log")
+        forwarder.add("   at MelonLoader.InternalUtils.RemoteAPI.Get()", "Latest.log")
+        forwarder.add("System.Net.Http.HttpRequestException: second attempt", "Latest.log")
+        forwarder.add("System.InvalidOperationException: real game failure", "Latest.log")
+        forwarder.flush()
+        warnings = [event for event in sender.events if event.get("type") == "game_log" and event.get("level") == "warning"]
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("first attempt" in event["message"] for event in warnings))
+        self.assertFalse(any("second attempt" in event.get("message", "") or "at MelonLoader" in event.get("message", "") for event in sender.events))
+        self.assertTrue(any(event.get("type") == "error" and "real game failure" in event["message"] for event in sender.events))
+        self.assertEqual(launcher.classify_game_line("[OVRPlugin][ERROR] XR_ERROR_FORM_FACTOR_UNAVAILABLE"), "error")
+        self.assertEqual(launcher.classify_game_line("Trace ID: unavailable"), "info")
+
     def test_log_rotation_restarts_at_zero(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

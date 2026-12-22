@@ -170,7 +170,7 @@ def event_display(event):
         if kind == "error":
             title = "Relay error" if event.get("source") == "relay" else title
         elif kind == "game_log":
-            title = "Game error" if event.get("level") == "error" else "Game log"
+            title = "Game error" if event.get("level") == "error" else "Game warning" if event.get("level") == "warning" else "Game log"
         elif kind == "server_log":
             title = "Relay log"
         description = event.get("message", "No details provided.")

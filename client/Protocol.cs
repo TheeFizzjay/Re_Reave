@@ -27,7 +27,7 @@ namespace ReaveCommunity.Client
     public static class Protocol
     {
         public const int Version = 1;
-        public const string ClientVersion = "1.3.0";
+        public const string ClientVersion = "1.3.1";
         public const int MaxFrame = 4096;
 
         public static Dictionary<string, object> Message(string type)

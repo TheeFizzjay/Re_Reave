@@ -164,12 +164,70 @@ class EventSender:
         self.worker.join(timeout=3)
 
 
+GAME_TRACE = re.compile(r"(?i)\btrace[_ -]?id\s*[:=]?\s*([A-Za-z0-9_.-]{8,120})|(?<![A-Za-z0-9_])(-?\d{8,}_\d{10,}_\d+)(?![A-Za-z0-9_])")
+GAME_ERROR = re.compile(r"(?i)\b(error|exception|failed|fatal|occurr?ed)\b|\b[A-Za-z_][A-Za-z0-9_.]*Exception\b|\bXR_ERROR_[A-Z0-9_]+\b")
+GAME_WARNING = re.compile(r"(?i)\bwarn(?:ing)?\b")
+GAME_EXPLICIT_ERROR = re.compile(r"(?i)\[(?:ERROR|FATAL)\]|\{!ERROR!\}|\b(?:fatal|error):")
+GAME_EXPLICIT_WARNING = re.compile(r"(?i)\[(?:WARN(?:ING)?)\]|\{WARNING\}|\bwarning:")
+GAME_SCREEN = re.compile(r"(?i)\ban error has occurr?ed\b")
+GAME_TELEMETRY = re.compile(r"(?i)\b(?:www\.)?facebook\.com\b|\b(?:config\.uca|cdp)\.cloud\.unity3d\.com\b|trimSchemaRequest|AnalyticsLifeTime")
+GAME_TELEMETRY_FAILURE = re.compile(r"(?i)curl|could not connect|couldn't connect|\b(?:failed|failure|error|errored|transienterror)\b|\b(?:timed?\s*out|timeout)\b")
+GAME_LOADER_WARNING = re.compile(r"(?i)\bRemoteAPI(?:\s+is)?\s+(?:unavailable|disabled)|\bRemoteAPI\b.*\b(?:continuing with cached|using cached|cached generation settings)")
+GAME_HTTP_EXCEPTION = re.compile(r"(?i)\b(?:System\.Net\.Http\.)?HttpRequestException\b")
+GAME_LOADER_STACK = re.compile(r"(?i)(?:^|\s)(?:at|--->)\s+(?:MelonLoader|System\.Net\.Http|RemoteAPI)\b")
+GAME_TIMESTAMP = re.compile(r"^\s*(?:\[\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\]\s*|(?P<code>E\d{4})\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*|\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)")
+GAME_NOISE = re.compile(r"(?i)(?:\bName=XR_[A-Z0-9_]+\b|\bXR_[A-Z0-9_]+\s*:\s*Version=|\bXR_[A-Z0-9_]+\s+(?:extension\s+)?(?:available|supported|enabled)\b|\bXR_(?:EXT|KHR|FB|META|OCULUS|MSFT|VARJO|HTC|VALVE|ULTRALEAP|ALMALENCE|MNDX|QCOM|PICO|BYTEDANCE|EPIC|MONADO|VIVE)_[A-Z0-9_]+\b|XRTextureManager::|RenderTexture::Create|IVRDeviceCallback_[A-Za-z0-9_]*Texture)")
+GAME_BOUNDARY = re.compile(r"(?i)(?=\[OVRPlugin\]\[(?:INFO|ERROR|WARN(?:ING)?|DEBUG|TRACE|VERBOSE)\])|(?=E\d{4}\s+\d{2}:\d{2}:\d{2})|(?=\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\{)")
+
+
+def classify_game_line(line):
+    if GAME_SCREEN.search(line):
+        return "error"
+    if GAME_TELEMETRY.search(line) and GAME_TELEMETRY_FAILURE.search(line):
+        return "warning"
+    if GAME_LOADER_WARNING.search(line) or ("remoteapi" in line.lower() and GAME_HTTP_EXCEPTION.search(line)):
+        return "warning"
+    if GAME_EXPLICIT_WARNING.search(line):
+        return "warning"
+    if GAME_EXPLICIT_ERROR.search(line):
+        return "error"
+    if GAME_WARNING.search(line):
+        return "warning"
+    return "error" if GAME_ERROR.search(line) else "info"
+
+
+def game_trace(line):
+    match = GAME_TRACE.search(line)
+    if not match:
+        return ""
+    value = (match.group(1) or match.group(2)).rstrip(".")
+    return value if match.group(2) or re.search(r"[0-9_-]", value) else ""
+
+
+def game_dedupe_key(line, loader_context=False):
+    if GAME_TELEMETRY.search(line) and GAME_TELEMETRY_FAILURE.search(line):
+        lower = line.lower()
+        if "facebook.com" in lower:
+            return "telemetry:facebook"
+        if "config.uca.cloud.unity3d.com" in lower:
+            return "telemetry:unity-config"
+        if "cdp.cloud.unity3d.com" in lower:
+            return "telemetry:unity-cdp"
+        return "telemetry:other"
+    if GAME_LOADER_WARNING.search(line):
+        return "loader:remoteapi:status"
+    if GAME_HTTP_EXCEPTION.search(line) and (loader_context or "remoteapi" in line.lower()):
+        return "loader:remoteapi:exception"
+    return GAME_TIMESTAMP.sub(lambda match: (match.group("code") + " ") if match.group("code") else "", line).strip()
+
+
 class LogForwarder:
     def __init__(self, game, sender, extra=()):
         self.game, self.sender = game, sender
         self.paths = game_log_paths(game, extra)
         self.states = {}
         self.seen = {}
+        self.loader_warnings = {}
         self.batch = []
         self.batch_size = 0
         self.stop_event = threading.Event()
@@ -204,7 +262,7 @@ class LogForwarder:
         self.scan()
         for path, state in self.states.items():
             if state["pending"]:
-                self.add(state["pending"].decode("utf-8-sig", errors="replace"), Path(path).name)
+                self.add_raw(state["pending"], Path(path).name)
                 state["pending"] = b""
         self.flush()
 
@@ -222,6 +280,7 @@ class LogForwarder:
                     prefix = stream.read(256)
                     if state["identity"] != identity or info.st_size < state["position"] or (state["prefix"] is not None and prefix[:len(state["prefix"])] != state["prefix"]):
                         state.update(position=0, identity=identity, pending=b"")
+                        self.loader_warnings.pop(path.name, None)
                     state["prefix"] = prefix
                     if info.st_size <= state["position"]:
                         continue
@@ -232,52 +291,70 @@ class LogForwarder:
                 state["position"] += len(data)
                 data = state["pending"] + data
                 lines = data.split(b"\n")
-                state["pending"] = lines.pop()[-32768:]
+                state["pending"] = lines.pop()[-65536:]
                 for raw in lines:
-                    self.add(raw.decode("utf-8-sig", errors="replace").rstrip("\r"), path.name)
+                    self.add_raw(raw, path.name)
             except OSError:
                 continue
+
+    def add_raw(self, raw, source):
+        text = raw.decode("utf-8-sig", errors="replace").rstrip("\r")
+        for line in GAME_BOUNDARY.split(text):
+            self.add(line, source)
 
     def add(self, line, source):
         line = line.strip()
         if not line:
             return
-        digest = hashlib.sha256(line.encode("utf-8", errors="replace")).hexdigest()
         now = time.monotonic()
-        if digest in self.seen and now - self.seen[digest] < 2:
+        if GAME_LOADER_WARNING.search(line):
+            self.loader_warnings[source] = now
+        loader_context = source in self.loader_warnings and now - self.loader_warnings[source] < 10
+        if loader_context and GAME_LOADER_STACK.search(line):
             return
-        self.seen[digest] = now
+        level = classify_game_line(line)
+        if loader_context and GAME_HTTP_EXCEPTION.search(line) and not GAME_SCREEN.search(line):
+            level = "warning"
+        if level == "info" and GAME_NOISE.search(line):
+            return
+        key = game_dedupe_key(line, loader_context)
+        cooldown = 300 if key.startswith(("telemetry:", "loader:")) else 30
+        if key in self.seen and now - self.seen[key] < cooldown:
+            return
+        self.seen[key] = now
         if len(self.seen) > 2000:
-            self.seen = {key: value for key, value in self.seen.items() if now - value < 60}
-        level = "error" if re.search(r"(?i)\b(error|exception|failed|fatal|trace\s*id)\b", line) else "warning" if re.search(r"(?i)\bwarn(?:ing)?\b", line) else "info"
-        trace = re.search(r"(?i)trace[_ ]?id\s*[:=]?\s*([A-Za-z0-9_.-]+)|(-?\d{8,}_\d{10,}_\d+)", line)
-        if level == "error":
+            self.seen = {key: value for key, value in self.seen.items() if now - value < 300}
+        trace = game_trace(line)
+        if level == "error" or GAME_SCREEN.search(line) or (trace and level != "warning"):
+            self.flush()
             event = {"type": "error", "source": "game", "level": "error", "message": line}
             if trace:
-                event["trace_id"] = trace.group(1) or trace.group(2)
+                event["trace_id"] = trace
             self.sender.emit(event)
-        if re.search(r"(?i)https?://|analytics|telemetry|crash\s*report|remoteapi|sent to (?:the )?developer|sending|outbound", line):
-            self.sender.emit({"type": "outbound", "source": "game", "message": line})
-        self.batch.append((source, level, line))
-        self.batch_size += len(line) + 1
-        if len(self.batch) >= 10 or self.batch_size >= 2500:
+        elif level == "warning":
             self.flush()
+            event = {"type": "game_log", "source": "game", "level": "warning", "message": "[" + source + "] " + line}
+            if trace:
+                event["trace_id"] = trace
+            self.sender.emit(event)
+        else:
+            self.batch.append((source, line))
+            self.batch_size += len(line) + 1
+            if len(self.batch) >= 10 or self.batch_size >= 2500:
+                self.flush()
+        if re.search(r"(?i)https?://|www\.facebook\.com|(?:config\.uca|cdp)\.cloud\.unity3d\.com|\b(?:analytics|telemetry|remoteapi)\b|crash\s*report|sent to (?:the )?developer|sending|outbound", line):
+            self.sender.emit({"type": "outbound", "source": "game", "message": "Game log notice (not proof of delivery): " + line})
 
     def flush(self):
         if not self.batch:
             self.last_flush = time.monotonic()
             return
         grouped = {}
-        for source, level, line in self.batch:
-            item = grouped.setdefault(source, {"level": "info", "lines": []})
-            if level == "error":
-                item["level"] = "warning"  # explicit error events already go to the errors channel
-            elif level == "warning" and item["level"] == "info":
-                item["level"] = level
-            item["lines"].append(line)
-        for source, item in grouped.items():
-            self.sender.emit({"type": "game_log", "source": "game", "level": item["level"],
-                              "message": "[" + source + "]\n" + "\n".join(item["lines"])})
+        for source, line in self.batch:
+            grouped.setdefault(source, []).append(line)
+        for source, lines in grouped.items():
+            self.sender.emit({"type": "game_log", "source": "game", "level": "info",
+                              "message": "[" + source + "]\n" + "\n".join(lines)})
         self.batch = []
         self.batch_size = 0
         self.last_flush = time.monotonic()

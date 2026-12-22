@@ -22,9 +22,17 @@ class EventTests(unittest.TestCase):
         self.assertEqual(event_channels({"type": "join"}), ("joins-leaves",))
         self.assertEqual(event_channels({"type": "online"}), ("online-status",))
         self.assertEqual(event_channels({"type": "game_log", "level": "error"}), ("game-logs", "errors"))
+        self.assertEqual(event_channels({"type": "game_log", "level": "warning"}), ("game-logs",))
         self.assertEqual(event_channels({"type": "outbound"}), ("outbound",))
         self.assertEqual(event_channels({"type": "bot_log"}), ("bot-logs",))
         self.assertIn("errors", CHANNEL_NAMES)
+
+    def test_game_warning_is_not_displayed_as_an_error(self):
+        warning = {"type": "game_log", "level": "warning", "message": "curl: (7) Failed to connect to www.facebook.com port 443"}
+        self.assertEqual(event_display(warning)[0], "Game warning")
+        self.assertEqual(event_channels(warning), ("game-logs",))
+        self.assertEqual(event_display({"type": "game_log", "level": "info", "message": "ready"})[0], "Game log")
+        self.assertEqual(event_display({"type": "game_log", "level": "error", "message": "Trace ID: -826143806_639385065486252530_0"})[0], "Game error")
 
     def test_redaction_preserves_trace_and_timestamps(self):
         text = "[17:56:12.248] C:\\Users\\Jay\\Reave\\GameAssembly.dll token=supersecret https://example.test/private?key=hidden 203.0.113.9 @everyone TRACE ID: -1050598968_639335013722179822_0"

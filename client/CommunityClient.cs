@@ -10,6 +10,7 @@ namespace ReaveCommunity.Client
 {
     public sealed class CommunityClient
     {
+        private const int DiagnosticLimit = 64;
         private readonly Settings settings;
         private readonly Action<string> log;
         private readonly Action<string> warning;
@@ -81,7 +82,7 @@ namespace ReaveCommunity.Client
             lock (gate)
             {
                 Queue<Dictionary<string, object>> queue = urgent ? urgentDiagnostics : diagnostics;
-                if (queue.Count >= 32)
+                if (queue.Count >= DiagnosticLimit)
                 {
                     queue.Dequeue();
                     if (!diagnosticsWarned) { diagnosticsWarned = true; dropped = true; }
@@ -93,7 +94,7 @@ namespace ReaveCommunity.Client
 
         private void FlushDiagnostics(NetworkStream stream, ref DateTime last)
         {
-            if ((DateTime.UtcNow - last).TotalSeconds < 1) return;
+            if ((DateTime.UtcNow - last).TotalMilliseconds < 750) return;
             Dictionary<string, object> value = null;
             lock (gate)
             {
