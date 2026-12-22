@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>ReaveCommunity.Client</AssemblyName>
+    <RootNamespace>ReaveCommunity.Client</RootNamespace>
+    <LangVersion>8.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <Optimize>true</Optimize>
+    <Deterministic>true</Deterministic>
+    <MelonLoaderDll Condition="'$(MelonLoaderDll)' == '' and Exists('$(MSBuildProjectDirectory)/lib/MelonLoader.dll')">$(MSBuildProjectDirectory)/lib/MelonLoader.dll</MelonLoaderDll>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="BuildStubs/**/*.cs" />
+    <Compile Remove="tests/**/*.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MelonLoaderDll)' != ''">
+    <Reference Include="MelonLoader">
+      <HintPath>$(MelonLoaderDll)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(MelonLoaderDll)' == ''">
+    <ProjectReference Include="BuildStubs/MelonLoader.Stubs.csproj" ReferenceOutputAssembly="true" Private="false" />
+  </ItemGroup>
+</Project>

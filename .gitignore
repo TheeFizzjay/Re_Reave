@@ -1,0 +1,11 @@
+# Local build output
+**/bin/
+**/obj/
+**/__pycache__/
+*.py[cod]
+.DS_Store
+# Game-specific files and private configuration
+client/lib/
+UserData/
+*.log
+# Keep the original DLL and the small prebuilt client deliverable tracked.

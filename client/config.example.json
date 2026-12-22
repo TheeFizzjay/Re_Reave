@@ -1,0 +1,13 @@
+{
+  "host": "127.0.0.1",
+  "port": 7777,
+  "room": "lobby",
+  "name": "Player",
+  "token": "",
+  "auto_connect": true,
+  "send_hz": 10,
+  "reconnect_seconds": 5,
+  "show_markers": true,
+  "scene_isolation": true,
+  "show_hud": true
+}
