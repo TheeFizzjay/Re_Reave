@@ -289,7 +289,7 @@ class Bot(discord.Client):
         self.lock = asyncio.Lock()
         self.event_queue = asyncio.Queue(maxsize=1000)
         self.event_worker = None
-        self.http = None
+        self.event_http = None  # discord.Client owns `http`; do not overwrite its Discord API client.
         self.latest_online = {}
         self.online_messages = {}
         self.warned_channels = set()
@@ -304,13 +304,13 @@ class Bot(discord.Client):
                 port = int(os.environ.get("REAVE_EVENTS_PORT", "8787"))
                 if not 1 <= port <= 65535:
                     raise ValueError("port must be 1-65535")
-                self.http = EventHTTP(self, token, host, port)
-                await self.http.start()
+                self.event_http = EventHTTP(self, token, host, port)
+                await self.event_http.start()
             except (OSError, ValueError) as error:
                 logging.warning("Discord event receiver disabled: %s", sanitize(str(error)))
-                if self.http is not None:
-                    await self.http.close()
-                self.http = None
+                if self.event_http is not None:
+                    await self.event_http.close()
+                self.event_http = None
         await self.tree.sync()
 
     async def on_ready(self):
@@ -319,8 +319,8 @@ class Bot(discord.Client):
         link = discord.utils.oauth_url(self.user.id, permissions=discord.Permissions(administrator=True),
                                        scopes=("bot", "applications.commands"))
         print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server or /setupupdate for existing channels.")
-        if self.http:
-            print(f"Private event receiver: http://{self.http.host}:{self.http.port}/events")
+        if self.event_http:
+            print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events")
         for guild in self.guilds:
             await self.publish_local(guild, {"type": "bot_log", "source": "discord-bot", "message": "Discord bot online."})
 
@@ -331,8 +331,8 @@ class Bot(discord.Client):
                 await self.event_worker
             except asyncio.CancelledError:
                 pass
-        if self.http:
-            await self.http.close()
+        if self.event_http:
+            await self.event_http.close()
         await super().close()
 
     def target_guild(self):

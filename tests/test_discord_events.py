@@ -1,9 +1,11 @@
 """Private Discord log routing and setup tests; no Discord connection is made."""
 
+import asyncio
 import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -114,6 +116,46 @@ if importlib.util.find_spec("discord"):
             return category
 
     class DiscordSetupTests(unittest.IsolatedAsyncioTestCase):
+        async def test_client_startup_keeps_discord_http(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            discord_http = instance.http
+            self.assertIsInstance(discord_http, discord.http.HTTPClient)
+            async with instance:
+                self.assertIs(instance.http, discord_http)
+                self.assertIs(discord_http.loop, asyncio.get_running_loop())
+                self.assertIsNone(instance.event_http)
+
+        async def test_event_receiver_lifecycle_is_separate(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            discord_http = instance.http
+            with patch.dict("os.environ", {"REAVE_EVENTS_TOKEN": "test-token", "REAVE_EVENTS_PORT": "8787"}), \
+                    patch("discord_bot.bot.EventHTTP") as receiver_type, \
+                    patch.object(instance.tree, "sync", new_callable=AsyncMock) as sync:
+                receiver = receiver_type.return_value
+                receiver.start = AsyncMock()
+                receiver.close = AsyncMock()
+                async with instance:
+                    await instance.setup_hook()
+                    self.assertIs(instance.http, discord_http)
+                    self.assertIs(instance.event_http, receiver)
+                    receiver.start.assert_awaited_once()
+                    sync.assert_awaited_once()
+                receiver.close.assert_awaited_once()
+                self.assertIs(instance.http, discord_http)
+
+        async def test_invalid_receiver_port_leaves_discord_http_intact(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            discord_http = instance.http
+            with patch.dict("os.environ", {"REAVE_EVENTS_TOKEN": "test-token", "REAVE_EVENTS_PORT": "invalid"}), \
+                    patch.object(instance.tree, "sync", new_callable=AsyncMock), self.assertLogs(level="WARNING"):
+                async with instance:
+                    await instance.setup_hook()
+                    self.assertIs(instance.http, discord_http)
+                    self.assertIsNone(instance.event_http)
+
         async def test_setupupdate_is_idempotent_and_private(self):
             guild = FakeGuild()
             category, created = await ensure_log_channels(guild)
