@@ -11,6 +11,7 @@ namespace ReaveCommunity.Client
         private readonly Dictionary<int, Marker> markers = new Dictionary<int, Marker>();
         private Type cameraType, gameObjectType, transformType, vectorType, quaternionType, sceneManagerType, objectType, primitiveType, rendererType, materialType, colorType, colliderType, guiType, rectType;
         private PropertyInfo cameraMain, cameraAll, cameraTransform, cameraEnabled, gameObjectActive, transformPosition, transformRotation, transformScale, gameObjectLayer, sceneName, rendererMaterial, materialColor, colliderEnabled, applicationProduct;
+        private readonly Dictionary<bool, Marker> handMarkers = new Dictionary<bool, Marker>();
         private MethodInfo activeScene, createPrimitive, setActive, destroy, getComponent, guiLabel, guiBox, cameraMainMethod, cameraAllMethod;
         private ConstructorInfo vectorConstructor, quaternionConstructor, colorConstructor, rectConstructor;
         private DateTime nextTry = DateTime.MinValue;
@@ -33,29 +34,7 @@ namespace ReaveCommunity.Client
             pose = new Pose { Qw = 1 }; Ensure(); if (cameraType == null || cameraTransform == null || transformPosition == null) return false;
             try
             {
-                object camera = null;
-                if (cameraMain != null) camera = cameraMain.GetValue(null, null);
-                else if (cameraMainMethod != null) camera = cameraMainMethod.Invoke(null, null);
-                if (camera == null && (cameraAll != null || cameraAllMethod != null))
-                {
-                    object cameras = cameraAll != null ? cameraAll.GetValue(null, null) : cameraAllMethod.Invoke(null, null);
-                    if (cameras is IEnumerable)
-                    {
-                        foreach (object candidate in (IEnumerable)cameras) if (IsCameraActive(candidate)) { camera = candidate; break; }
-                    }
-                    else if (cameras != null)
-                    {
-                        PropertyInfo length = cameras.GetType().GetProperty("Length", BindingFlags.Public | BindingFlags.Instance);
-                        PropertyInfo item = cameras.GetType().GetProperty("Item", BindingFlags.Public | BindingFlags.Instance);
-                        if (length != null && item != null)
-                        {
-                            int count = Convert.ToInt32(length.GetValue(cameras, null));
-                            for (int i = 0; i < count; i++) { object candidate = item.GetValue(cameras, new object[] { i }); if (IsCameraActive(candidate)) { camera = candidate; break; } }
-                        }
-                    }
-                }
-                if (camera == null) return false;
-                object transform = cameraTransform.GetValue(camera, null); if (transform == null) return false;
+                object transform = CameraTransform(); if (transform == null) return false;
                 object position = transformPosition.GetValue(transform, null); if (position == null) return false;
                 pose.X = Number(position, "x"); pose.Y = Number(position, "y"); pose.Z = Number(position, "z");
                 if (transformRotation != null)
@@ -64,6 +43,44 @@ namespace ReaveCommunity.Client
                     if (rotation != null) { pose.Qx = Number(rotation, "x"); pose.Qy = Number(rotation, "y"); pose.Qz = Number(rotation, "z"); pose.Qw = Number(rotation, "w"); }
                 }
                 pose.Scene = Scene(); return pose.IsValid();
+            }
+            catch (Exception) { return false; }
+        }
+
+        private object CameraTransform()
+        {
+            if (cameraType == null || cameraTransform == null) return null;
+            object camera = null;
+            if (cameraMain != null) camera = cameraMain.GetValue(null, null);
+            else if (cameraMainMethod != null) camera = cameraMainMethod.Invoke(null, null);
+            if (camera == null && (cameraAll != null || cameraAllMethod != null))
+            {
+                object cameras = cameraAll != null ? cameraAll.GetValue(null, null) : cameraAllMethod.Invoke(null, null);
+                if (cameras is IEnumerable)
+                { foreach (object candidate in (IEnumerable)cameras) if (IsCameraActive(candidate)) { camera = candidate; break; } }
+                else if (cameras != null)
+                {
+                    PropertyInfo length = cameras.GetType().GetProperty("Length", BindingFlags.Public | BindingFlags.Instance);
+                    PropertyInfo item = cameras.GetType().GetProperty("Item", BindingFlags.Public | BindingFlags.Instance);
+                    if (length != null && item != null)
+                    {
+                        int count = Convert.ToInt32(length.GetValue(cameras, null));
+                        for (int i = 0; i < count; i++) { object candidate = item.GetValue(cameras, new object[] { i }); if (IsCameraActive(candidate)) { camera = candidate; break; } }
+                    }
+                }
+            }
+            return camera == null ? null : cameraTransform.GetValue(camera, null);
+        }
+
+        public bool ApplyCamera(Pose pose)
+        {
+            Ensure(); if (transformPosition == null || transformRotation == null || !transformPosition.CanWrite || !transformRotation.CanWrite) return false;
+            try
+            {
+                object transform = CameraTransform(); if (transform == null) return false;
+                transformPosition.SetValue(transform, NewVector(pose.X, pose.Y, pose.Z), null);
+                transformRotation.SetValue(transform, NewQuaternion(pose.Qx, pose.Qy, pose.Qz, pose.Qw), null);
+                return true;
             }
             catch (Exception) { return false; }
         }
@@ -99,14 +116,77 @@ namespace ReaveCommunity.Client
         }
 
         public void Clear()
-        { foreach (Marker marker in markers.Values) Destroy(marker.Object); markers.Clear(); }
+        {
+            foreach (Marker marker in markers.Values) Destroy(marker.Object); markers.Clear();
+            foreach (Marker marker in handMarkers.Values) Destroy(marker.Object); handMarkers.Clear();
+        }
 
-        public bool DrawHud(string text)
+        public void UpdateHands(Pose left, Pose right)
+        {
+            Ensure(); if (gameObjectType == null || createPrimitive == null || transformPosition == null) return;
+            UpdateHand(true, left); UpdateHand(false, right);
+        }
+
+        private void UpdateHand(bool left, Pose pose)
+        {
+            Marker marker; if (!handMarkers.TryGetValue(left, out marker))
+            {
+                marker = Create(new Peer { Id = left ? 1 : 2, Name = left ? "Desktop left hand" : "Desktop right hand" });
+                if (marker == null) return;
+                handMarkers.Add(left, marker);
+                if (transformScale != null && transformScale.CanWrite) try { transformScale.SetValue(marker.Transform, NewVector(0.08, 0.08, 0.08), null); } catch (Exception) { }
+            }
+            SetPosition(marker.Transform, pose.X, pose.Y, pose.Z); SetRotation(marker.Transform, pose.Qx, pose.Qy, pose.Qz, pose.Qw);
+        }
+
+        public bool DisableXR()
+        {
+            bool changed = false;
+            try
+            {
+                Type settings = Find("UnityEngine.XR.XRSettings", "UnityEngine.XRModule", "UnityEngine.VRModule", "UnityEngine.CoreModule", "UnityEngine");
+                if (settings != null)
+                {
+                    PropertyInfo enabled = settings.GetProperty("enabled", BindingFlags.Public | BindingFlags.Static);
+                    if (enabled != null && enabled.CanWrite) { enabled.SetValue(null, false, null); changed = true; }
+                    PropertyInfo mirror = settings.GetProperty("showDeviceView", BindingFlags.Public | BindingFlags.Static);
+                    if (mirror != null && mirror.CanWrite) mirror.SetValue(null, false, null);
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                Type general = Find("UnityEngine.XR.Management.XRGeneralSettings", "Unity.XR.Management");
+                if (general == null) return changed;
+                PropertyInfo instance = general.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static);
+                if (instance == null) return changed;
+                object value = instance.GetValue(null, null); if (value == null) return changed;
+                FieldInfo init = general.GetField("m_InitManagerOnStart", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (init != null && init.FieldType == typeof(bool)) { init.SetValue(value, false); changed = true; }
+                PropertyInfo manager = general.GetProperty("Manager", BindingFlags.Public | BindingFlags.Instance);
+                if (manager == null) return changed;
+                object target = manager.GetValue(value, null); if (target == null) return changed;
+                PropertyInfo loading = target.GetType().GetProperty("automaticLoading", BindingFlags.Public | BindingFlags.Instance);
+                if (loading != null && loading.CanWrite) { loading.SetValue(target, false, null); changed = true; }
+                PropertyInfo running = target.GetType().GetProperty("automaticRunning", BindingFlags.Public | BindingFlags.Instance);
+                if (running != null && running.CanWrite) { running.SetValue(target, false, null); changed = true; }
+                PropertyInfo active = target.GetType().GetProperty("activeLoader", BindingFlags.Public | BindingFlags.Instance);
+                if (active != null && active.GetValue(target, null) == null) return changed;
+                MethodInfo stop = target.GetType().GetMethod("StopSubsystems", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (stop != null) { stop.Invoke(target, null); changed = true; }
+                MethodInfo deinitialize = target.GetType().GetMethod("DeinitializeLoader", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (deinitialize != null) { deinitialize.Invoke(target, null); changed = true; }
+            }
+            catch (Exception) { }
+            return changed;
+        }
+
+        public bool DrawHud(string text, bool desktop = false)
         {
             EnsureHud(); if (!hudAvailable) return false;
             try
             {
-                object box = NewRect(12, 12, 400, 82); object label = NewRect(20, 20, 384, 66);
+                object box = NewRect(12, 12, 400, desktop ? 130 : 82); object label = NewRect(20, 20, 384, desktop ? 114 : 66);
                 if (box == null || label == null) return false;
                 if (guiBox != null) guiBox.Invoke(null, new object[] { box, "" });
                 guiLabel.Invoke(null, new object[] { label, text }); return true;
@@ -207,6 +287,11 @@ namespace ReaveCommunity.Client
         {
             Type type = value.GetType(); FieldInfo field = type.GetField(name, BindingFlags.Public | BindingFlags.Instance);
             if (field != null) field.SetValue(value, (float)number);
+            else
+            {
+                PropertyInfo property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                if (property != null && property.CanWrite) property.SetValue(value, (float)number, null);
+            }
         }
         private static bool HasPeer(Peer[] peers, int id) { foreach (Peer peer in peers) if (peer != null && peer.Id == id) return true; return false; }
 

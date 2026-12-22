@@ -20,6 +20,7 @@ namespace MelonLoader
     {
         public virtual void OnInitializeMelon() { }
         public virtual void OnUpdate() { }
+        public virtual void OnLateUpdate() { }
         public virtual void OnGUI() { }
         public virtual void OnApplicationQuit() { }
         public virtual void OnDeinitializeMelon() { }

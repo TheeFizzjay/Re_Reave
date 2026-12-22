@@ -30,9 +30,9 @@ class ClientTests(unittest.TestCase):
         import clr
         clr.AddReference(loader)
         clr.AddReference(str(ROOT / "client" / "ReaveCommunity.Client.dll"))
-        from ReaveCommunity.Client import CommunityClient, Json, Pose, Protocol, Settings
+        from ReaveCommunity.Client import CommunityClient, DesktopControls, DesktopInput, Json, Pose, Protocol, Settings
         from System import Action, String
-        cls.CommunityClient, cls.Json, cls.Pose, cls.Protocol, cls.Settings = CommunityClient, Json, Pose, Protocol, Settings
+        cls.CommunityClient, cls.DesktopControls, cls.DesktopInput, cls.Json, cls.Pose, cls.Protocol, cls.Settings = CommunityClient, DesktopControls, DesktopInput, Json, Pose, Protocol, Settings
         cls.Action, cls.String = Action, String
 
     def port(self):
@@ -91,6 +91,61 @@ class ClientTests(unittest.TestCase):
             if client is not None: client.Stop()
             if peer is not None: peer.close()
             process.terminate(); process.wait(timeout=5); process.stdout.close()
+
+    def test_desktop_movement_and_hands(self):
+        pose = self.Pose(); pose.Qw = 1
+        controls = self.DesktopControls(); controls.Initialize(pose)
+        key = self.DesktopInput(); key.Focused = True; key.W = True
+        controls.Update(key, 1)
+        self.assertAlmostEqual(controls.Z, 0.3, places=5)  # dt is capped at 0.1 seconds
+        key.W = False; key.Three = True
+        controls.Update(key, 0.1)
+        self.assertEqual(controls.Mode, 3)
+        key.Three = False; key.D = True; key.I = True
+        controls.Update(key, 0.1)
+        self.assertGreater(controls.LeftX, -0.2)
+        self.assertGreater(controls.RightZ, 0.4)
+        key.D = False; key.I = False; key.Zero = True
+        controls.Update(key, 0.1)
+        self.assertAlmostEqual(controls.LeftX, -0.2, places=5)
+        self.assertAlmostEqual(controls.RightZ, 0.4, places=5)
+        key.Zero = False; key.One = True
+        controls.Update(key, 0.1)
+        self.assertEqual(controls.Mode, 1)
+        key.One = False; key.Look = True; key.MouseX = 100; key.MouseY = 100
+        controls.Update(key, 0.1)
+        key.MouseX = 110; key.MouseY = 105
+        controls.Update(key, 0.1)
+        self.assertGreater(controls.Yaw, 0)
+        self.assertGreater(controls.Pitch, 0)
+        camera = controls.CameraPose("Dungeon")
+        self.assertTrue(camera.IsValid())
+        self.assertAlmostEqual(camera.Qx*camera.Qx + camera.Qy*camera.Qy + camera.Qz*camera.Qz + camera.Qw*camera.Qw, 1, places=5)
+        left = controls.HandPose(True, "Dungeon")
+        self.assertTrue(left.IsValid())
+        self.assertLess(left.Y, controls.Y - 0.3)
+        self.assertAlmostEqual(left.Qx, camera.Qx, places=5)
+        self.assertAlmostEqual(left.Qy, camera.Qy, places=5)
+
+    def test_desktop_settings_and_environment(self):
+        import tempfile
+        from System import Environment
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text('{"desktop_mode":true}')
+            old = Environment.GetEnvironmentVariable("REAVE_DESKTOP")
+            try:
+                Environment.SetEnvironmentVariable("REAVE_DESKTOP", None)
+                settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
+                self.assertTrue(settings.DesktopMode)
+                Environment.SetEnvironmentVariable("REAVE_DESKTOP", "0")
+                settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
+                self.assertFalse(settings.DesktopMode)
+                Environment.SetEnvironmentVariable("REAVE_DESKTOP", "1")
+                settings = self.Settings.Load(str(path), self.Action[self.String](lambda value: None))
+                self.assertTrue(settings.DesktopMode)
+            finally:
+                Environment.SetEnvironmentVariable("REAVE_DESKTOP", old)
 
     def test_json_and_proof(self):
         value = self.Json.ParseObject('{"name":"A\\nB","n":1.5,"ok":true}')

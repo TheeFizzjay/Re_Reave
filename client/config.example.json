@@ -9,5 +9,6 @@
   "reconnect_seconds": 5,
   "show_markers": true,
   "scene_isolation": true,
-  "show_hud": true
+  "show_hud": true,
+  "desktop_mode": false
 }

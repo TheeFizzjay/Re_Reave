@@ -1,0 +1,25 @@
+{
+  "device": "quest2",
+  "controller": "oculus_touch",
+  "runtime_name": "Oculus",
+  "accept_time_zero": true,
+  "discover_before_running": true,
+  "room": "none",
+  "show_welcome": false,
+  "show_ui": false,
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "maximized": false
+  },
+  "views": {
+    "width": 1024,
+    "height": 1024,
+    "mirror": "left"
+  },
+  "controls": {
+    "move_speed": 2.0,
+    "hand_speed": 0.3,
+    "primary_hand": "right"
+  }
+}
