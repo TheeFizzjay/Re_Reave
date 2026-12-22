@@ -1,6 +1,6 @@
 # Reave Revival Discord bot
 
-This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `/setupupdate`, private developer logs, and a local authenticated event receiver for the community relay and game launcher.
+This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `!setupupdate` and `/setupupdate`, private developer logs, and a local authenticated event receiver for the community relay and game launcher.
 
 ## Install
 
@@ -10,7 +10,7 @@ Requires Python 3.10+.
 python -m pip install -r discord_bot/requirements.txt
 ```
 
-Create a Discord application/bot in the Discord Developer Portal, enable the bot, and invite it to your server using the link printed by the script. Keep the bot token private; do not put it in source or chat.
+Create a Discord application/bot in the Discord Developer Portal, enable the bot, and invite it to your server using the link printed by the script. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** so `!setupupdate` can read ordinary guild messages; save and restart the bot. Keep the bot token private; do not put it in source or chat.
 
 Windows PowerShell:
 
@@ -30,15 +30,15 @@ export REAVE_DISCORD_GUILD_ID='your-discord-server-id'
 python3 discord_bot/bot.py
 ```
 
-`REAVE_DISCORD_GUILD_ID` is optional when the bot is in exactly one server. Set it when the bot is in multiple servers so events cannot go to the wrong guild. The bot prints an invite link and syncs slash commands globally; Discord can take time to show new global commands. Restart the bot after updating it.
+`REAVE_DISCORD_GUILD_ID` is optional when the bot is in exactly one server. Set it when the bot is in multiple servers so events cannot go to the wrong guild. The bot prints an invite link and syncs slash commands globally in the background; Discord can take time to show new global commands. Once the bot is online, type `!setupupdate` in a server channel without waiting for slash registration. Restart the bot after updating it.
 
 ## Setup commands
 
 - `/make` creates the original server layout and now also creates the developer log category. It is safe to rerun; it does not duplicate existing channels.
-- `/setupupdate` is for an existing server. It creates missing log channels, repairs their permissions, and does not recreate or alter your public/community/staff channels. It is safe to rerun.
+- `!setupupdate` and `/setupupdate` are aliases for an existing server. They create missing log channels, repair their permissions, and do not recreate or alter your public/community/staff channels. Either is safe to rerun. The prefix command replies in the channel where it was sent; the slash command replies privately.
 - `/online` is developer-only and shows the latest relay snapshot; the same snapshot is kept up to date in `🟢・online-status`.
 
-`/make` and `/setupupdate` require Discord Administrator permission. The bot needs permission to manage roles/channels and send embeds. Place its role above the Revival roles if Discord rejects role assignment. Discord server owners and users with Administrator can bypass channel permissions; other roles, including Warden unless they also have Restoration Team, cannot see the log category.
+`/make`, `!setupupdate`, and `/setupupdate` require Discord Administrator permission. The bot needs permission to manage roles/channels and send embeds; it also needs View Channel and Send Messages where you type `!setupupdate`. Place its role above the Revival roles if Discord rejects role assignment. Discord server owners and users with Administrator can bypass channel permissions; other roles, including Warden unless they also have Restoration Team, cannot see the log category.
 
 ## Private log category
 
@@ -67,4 +67,4 @@ The relay emits joins, leaves, errors, startup/shutdown and an online snapshot e
 
 For a remote setup, set `REAVE_EVENTS_URL` to the bot receiver URL and bind the bot with `REAVE_EVENTS_HOST=0.0.0.0` only behind a trusted VPN/firewall or HTTPS reverse proxy. The receiver uses bearer authentication; plain HTTP outside loopback is not encrypted. The game and relay never need the Discord bot token.
 
-If the bot is offline, relay/game operation continues; event delivery is best-effort and bounded. Run `/setupupdate` before expecting logs to appear. The launcher blocks native Internet traffic; it forwards log lines and policy notices, not arbitrary network packets or unknown Alta API payloads.
+If the bot is offline, relay/game operation continues; event delivery is best-effort and bounded. Run `!setupupdate` or `/setupupdate` before expecting logs to appear. The launcher blocks native Internet traffic; it forwards log lines and policy notices, not arbitrary network packets or unknown Alta API payloads.

@@ -284,11 +284,14 @@ class EventHTTP:
 
 class Bot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.lock = asyncio.Lock()
         self.event_queue = asyncio.Queue(maxsize=1000)
         self.event_worker = None
+        self.command_sync_task = None
         self.event_http = None  # discord.Client owns `http`; do not overwrite its Discord API client.
         self.latest_online = {}
         self.online_messages = {}
@@ -311,29 +314,74 @@ class Bot(discord.Client):
                 if self.event_http is not None:
                     await self.event_http.close()
                 self.event_http = None
-        await self.tree.sync()
+        if self.command_sync_task is None:
+            self.command_sync_task = asyncio.create_task(self.sync_commands())
+
+    async def sync_commands(self):
+        try:
+            await self.tree.sync()
+        except (discord.HTTPException, OSError, asyncio.TimeoutError) as error:
+            logging.warning("Could not sync slash commands; !setupupdate remains available: %s", sanitize(str(error)))
 
     async def on_ready(self):
         if self.event_worker is None:
             self.event_worker = asyncio.create_task(self.consume_events())
         link = discord.utils.oauth_url(self.user.id, permissions=discord.Permissions(administrator=True),
                                        scopes=("bot", "applications.commands"))
-        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server or /setupupdate for existing channels.")
+        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, or !setupupdate (or /setupupdate) for existing channels.")
         if self.event_http:
             print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events")
         for guild in self.guilds:
             await self.publish_local(guild, {"type": "bot_log", "source": "discord-bot", "message": "Discord bot online."})
 
+    async def on_message(self, message: discord.Message):
+        if message.guild is None or message.author.bot or message.content.strip().casefold() != "!setupupdate":
+            return
+        result = await self.update_setup(message.guild, message.author)
+        try:
+            await message.channel.send(content=result, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as error:
+            logging.warning("Could not reply to !setupupdate in guild %s: %s", message.guild.id, sanitize(str(error)))
+
     async def close(self):
-        if self.event_worker is not None:
-            self.event_worker.cancel()
-            try:
-                await self.event_worker
-            except asyncio.CancelledError:
-                pass
+        for task in (self.event_worker, self.command_sync_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         if self.event_http:
             await self.event_http.close()
         await super().close()
+
+    def setup_update_unavailable(self, user):
+        permissions = getattr(user, "guild_permissions", None)
+        if permissions is None or not permissions.administrator:
+            return "Admins only."
+        if self.lock.locked():
+            return "Already updating."
+        return None
+
+    async def update_setup(self, guild, user):
+        unavailable = self.setup_update_unavailable(user)
+        if unavailable:
+            return unavailable
+        async with self.lock:
+            try:
+                lead = discord.utils.get(guild.roles, name=LEAD)
+                _, created = await ensure_log_channels(guild)
+                if lead is None:
+                    lead = discord.utils.get(guild.roles, name=LEAD)
+                    if lead is not None:
+                        await user.add_roles(lead)
+                await self.publish_local(guild, {"type": "bot_log", "source": "discord-bot",
+                    "message": f"Developer log setup updated by {user.display_name}."})
+            except discord.Forbidden:
+                return "Missing permissions. Give the bot Administrator and place its role above the Revival roles."
+            except discord.HTTPException as error:
+                return f"Discord error: {sanitize(str(error))}"
+        return "Developer-only log channels are ready. " + ("Created: " + ", ".join(created) + "." if created else "Existing channels were verified; nothing was duplicated.")
 
     def target_guild(self):
         configured = os.environ.get("REAVE_DISCORD_GUILD_ID", "")
@@ -372,14 +420,14 @@ class Bot(discord.Client):
         if category is None:
             if guild.id not in self.warned_channels:
                 self.warned_channels.add(guild.id)
-                logging.warning("Run /setupupdate in guild %s to create the private log channels", guild.id)
+                logging.warning("Run !setupupdate or /setupupdate in guild %s to create the private log channels", guild.id)
             return
         for key in event_channels(event):
             channel = find_text(category.text_channels, CHANNEL_NAMES[key])
             if channel is None:
                 if (guild.id, key) not in self.warned_channels:
                     self.warned_channels.add((guild.id, key))
-                    logging.warning("Missing private log channel %s; run /setupupdate", key)
+                    logging.warning("Missing private log channel %s; run !setupupdate or /setupupdate", key)
                 continue
             if key == "online-status":
                 await self.publish_online(guild, channel, event)
@@ -469,26 +517,11 @@ async def make(interaction: discord.Interaction):
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def setupupdate(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("Admins only.", ephemeral=True)
-    if bot.lock.locked():
-        return await interaction.response.send_message("Already updating.", ephemeral=True)
+    unavailable = bot.setup_update_unavailable(interaction.user)
+    if unavailable:
+        return await interaction.response.send_message(unavailable, ephemeral=True)
     await interaction.response.defer(ephemeral=True, thinking=True)
-    async with bot.lock:
-        try:
-            lead = discord.utils.get(interaction.guild.roles, name=LEAD)
-            _, created = await ensure_log_channels(interaction.guild)
-            if lead is None:
-                lead = discord.utils.get(interaction.guild.roles, name=LEAD)
-                if lead is not None:
-                    await interaction.user.add_roles(lead)
-            await bot.publish_local(interaction.guild, {"type": "bot_log", "source": "discord-bot",
-                "message": f"Developer log setup updated by {interaction.user.display_name}."})
-        except discord.Forbidden:
-            return await interaction.followup.send("Missing permissions. Give the bot Administrator and place its role above the Revival roles.", ephemeral=True)
-        except discord.HTTPException as error:
-            return await interaction.followup.send(f"Discord error: {sanitize(str(error))}", ephemeral=True)
-    text = "Developer-only log channels are ready. " + ("Created: " + ", ".join(created) + "." if created else "Existing channels were verified; nothing was duplicated.")
+    text = await bot.update_setup(interaction.guild, interaction.user)
     await interaction.followup.send(text, ephemeral=True)
 
 
@@ -539,7 +572,10 @@ def main():
     token = os.environ.get("DISCORD_TOKEN", "")
     if not token:
         raise SystemExit("Set DISCORD_TOKEN in your environment; never put it in source or chat.")
-    bot.run(token)
+    try:
+        bot.run(token)
+    except discord.PrivilegedIntentsRequired:
+        raise SystemExit("Enable Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents, save, and restart the bot.") from None
 
 
 if __name__ == "__main__":

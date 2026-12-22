@@ -6,7 +6,7 @@ This repository contains three matching pieces:
 | --- | --- | --- |
 | **Headless server** | Accepts TCP connections, rooms, shared-token handshakes and player camera positions; no GUI, Unity, or game files required | `server/reave_server.py` |
 | **Client mod** | MelonLoader IL2CPP mod that connects to that server, relays the local camera, and shows simple markers for peers; optional headset-free desktop controls | `client/ReaveCommunity.Client.dll` (prebuilt), `client/` (source) |
-| **Discord bot** | Preserves your Revival setup bot and adds `/setupupdate` plus developer-only joins, online status, game/relay logs and errors | `discord_bot/bot.py` |
+| **Discord bot** | Preserves your Revival setup bot and adds `!setupupdate` / `/setupupdate` plus developer-only joins, online status, game/relay logs and errors | `discord_bot/bot.py` |
 
 **Important:** this is a working community relay/peer overlay, **not a restoration of Alta's original game server**. It does not implement or bypass the original login, matchmaking, raid simulation, combat, AI, loot, inventory persistence, or account services. The supplied `Assembly-CSharp.dll` is an IL2CPP interop wrapper: it contains UI/helpers, not the original networking implementation. The client is compiled and tested against the included server; no Windows Reave executable or headset was available here, so Unity camera/marker integration and the headset-free launch have not been verified in-game.
 
@@ -113,7 +113,7 @@ To route logs to your Discord bot:
 
 1. Install the bot dependency: `python -m pip install -r discord_bot/requirements.txt`.
 2. Set `DISCORD_TOKEN`, `REAVE_EVENTS_TOKEN` (a separate long random secret), and optionally `REAVE_DISCORD_GUILD_ID` in the bot process. Start `python discord_bot/bot.py`; keep it running.
-3. Run `/setupupdate` in your existing Discord server, or `/make` for a new one. It creates `🧾 LOGS` and developer-only channels for game logs, relay logs, joins/leaves, online status, errors, outbound notices and bot logs. It is safe to rerun and does not alter existing public/staff channels.
+3. Enable **Message Content Intent** in the Discord Developer Portal for the prefix command, then run `!setupupdate` (available once the bot is online) or `/setupupdate` in your existing Discord server; use `/make` for a new one. It creates `🧾 LOGS` and developer-only channels for game logs, relay logs, joins/leaves, online status, errors, outbound notices and bot logs. It is safe to rerun and does not alter existing public/staff channels.
 4. Set the same `REAVE_EVENTS_TOKEN` in the relay and launcher environment. The default receiver is `http://127.0.0.1:8787/events`; it is disabled if the token is unset. The game never needs your Discord bot token.
 
 The relay emits joins/leaves, errors, startup/shutdown and an online snapshot every 60 seconds; `--online-interval 0` disables periodic snapshots. The launcher forwards new lines from `MelonLoader/Latest.log`, Unity `Player.log`, and optional `--log-file PATH` files. Logs are sanitized for tokens, credentials, public IPs and Windows usernames before posting; Discord's `@everyone`/`@here` mentions are neutralized. The bot receiver is loopback-only by default; use HTTPS or a trusted VPN for remote senders. See [Discord bot setup](discord_bot/README.md) for commands, permissions and examples.

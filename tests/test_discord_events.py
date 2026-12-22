@@ -5,6 +5,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,13 @@ if importlib.util.find_spec("discord"):
     class FakeRole:
         def __init__(self, name):
             self.name = name
+
+    class FakeUser:
+        def __init__(self, administrator=True, is_bot=False):
+            self.guild_permissions = SimpleNamespace(administrator=administrator)
+            self.bot = is_bot
+            self.display_name = "Admin"
+            self.add_roles = AsyncMock()
 
     class FakeChannel:
         def __init__(self, name, topic=None):
@@ -141,6 +149,7 @@ if importlib.util.find_spec("discord"):
                     self.assertIs(instance.http, discord_http)
                     self.assertIs(instance.event_http, receiver)
                     receiver.start.assert_awaited_once()
+                    await instance.command_sync_task
                     sync.assert_awaited_once()
                 receiver.close.assert_awaited_once()
                 self.assertIs(instance.http, discord_http)
@@ -155,6 +164,89 @@ if importlib.util.find_spec("discord"):
                     await instance.setup_hook()
                     self.assertIs(instance.http, discord_http)
                     self.assertIsNone(instance.event_http)
+                    await instance.command_sync_task
+
+        async def test_prefix_setupupdate_is_admin_only(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            guild = FakeGuild()
+            channel = FakeChannel("general")
+            user = FakeUser(administrator=False)
+            message = SimpleNamespace(guild=guild, author=user, content="!setupupdate", channel=channel)
+            await instance.on_message(message)
+            self.assertEqual(guild.categories, [])
+            self.assertEqual(channel.sent[0]["content"], "Admins only.")
+            user.add_roles.assert_not_awaited()
+
+        async def test_prefix_setupupdate_ignores_dms_bots_and_other_messages(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            guild = FakeGuild()
+            channel = FakeChannel("general")
+            for target, user, content in ((None, FakeUser(), "!setupupdate"),
+                                          (guild, FakeUser(is_bot=True), "!setupupdate"),
+                                          (guild, FakeUser(), "hello !setupupdate"),
+                                          (guild, FakeUser(), "!setupupdate extra")):
+                await instance.on_message(SimpleNamespace(guild=target, author=user, content=content, channel=channel))
+            self.assertEqual(guild.categories, [])
+            self.assertEqual(channel.sent, [])
+
+        async def test_prefix_and_slash_setupupdate_share_idempotent_setup(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            guild = FakeGuild()
+            channel = FakeChannel("general")
+            user = FakeUser()
+            message = SimpleNamespace(guild=guild, author=user, content="  !SeTuPuPdAtE  ", channel=channel)
+            await instance.on_message(message)
+            self.assertIn("Created:", channel.sent[0]["content"])
+            self.assertEqual(len(guild.categories), 1)
+            self.assertEqual(len(guild.categories[0].text_channels), 7)
+            user.add_roles.assert_awaited_once()
+            interaction = SimpleNamespace(guild=guild, user=user,
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()))
+            with patch("discord_bot.bot.bot", instance):
+                await bot.tree.get_command("setupupdate").callback(interaction)
+            interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            interaction.followup.send.assert_awaited_once()
+            self.assertIn("nothing was duplicated", interaction.followup.send.await_args.args[0])
+            self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+            self.assertEqual(len(guild.categories), 1)
+            self.assertEqual(len(guild.categories[0].text_channels), 7)
+            user.add_roles.assert_awaited_once()
+
+        def test_missing_message_content_intent_has_actionable_error(self):
+            from discord_bot.bot import main
+            with patch.dict("os.environ", {"DISCORD_TOKEN": "test-token"}), \
+                    patch("discord_bot.bot.bot.run", side_effect=discord.PrivilegedIntentsRequired(None)):
+                with self.assertRaisesRegex(SystemExit, "Enable Message Content Intent"):
+                    main()
+
+        async def test_prefix_works_while_slash_sync_is_pending(self):
+            from discord_bot.bot import Bot
+            instance = Bot()
+            self.assertTrue(instance.intents.message_content)
+            self.assertTrue(instance.intents.guild_messages)
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_sync():
+                started.set()
+                await release.wait()
+
+            guild = FakeGuild()
+            channel = FakeChannel("general")
+            message = SimpleNamespace(guild=guild, author=FakeUser(), content="!setupupdate", channel=channel)
+            with patch.dict("os.environ", {"REAVE_EVENTS_TOKEN": ""}), patch.object(instance.tree, "sync", side_effect=slow_sync):
+                async with instance:
+                    await instance.setup_hook()
+                    await started.wait()
+                    self.assertFalse(instance.command_sync_task.done())
+                    await instance.on_message(message)
+                    self.assertEqual(len(guild.categories), 1)
+                    self.assertIn("Created:", channel.sent[0]["content"])
+                    release.set()
+                    await instance.command_sync_task
 
         async def test_setupupdate_is_idempotent_and_private(self):
             guild = FakeGuild()
@@ -176,7 +268,9 @@ if importlib.util.find_spec("discord"):
             self.assertTrue(all(channel.edits for channel in category.text_channels))
 
         def test_commands_are_registered(self):
-            self.assertIsNotNone(bot.tree.get_command("setupupdate"))
+            command = bot.tree.get_command("setupupdate")
+            self.assertIsNotNone(command)
+            self.assertTrue(command.default_permissions.administrator)
             self.assertIsNotNone(bot.tree.get_command("online"))
             self.assertIsNotNone(bot.tree.get_command("make"))
 
