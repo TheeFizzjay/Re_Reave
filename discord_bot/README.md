@@ -10,6 +10,8 @@ Requires Python 3.10+.
 python -m pip install -r discord_bot/requirements.txt
 ```
 
+On Windows, you can double-click `discord_bot/start-bot.bat`; it checks the selected Python interpreter and installs missing bot dependencies automatically. If you run `bot.py` directly and see `No module named 'discord'`, run `py -3 -m pip install "discord.py>=2.4,<3"` (or `python -m pip install "discord.py>=2.4,<3"` if `py` is unavailable), then restart the bot. Use the same interpreter for installation and launch.
+
 Create a Discord application/bot in the Discord Developer Portal, enable the bot, and invite it to your server using the link printed by the script. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** so `!setupupdate` can read ordinary guild messages; save and restart the bot. Keep the bot token private; do not put it in source or chat.
 
 Windows PowerShell:

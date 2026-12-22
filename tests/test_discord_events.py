@@ -2,7 +2,10 @@
 
 import asyncio
 import importlib.util
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +18,33 @@ from discord_bot.events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channe
 
 
 class EventTests(unittest.TestCase):
+    def test_direct_bot_start_explains_missing_discord_dependency(self):
+        environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+        environment["PYTHONNOUSERSITE"] = "1"
+        result = subprocess.run([sys.executable, "-S", str(ROOT / "discord_bot" / "bot.py")],
+                                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing Discord bot dependency", result.stderr)
+        self.assertIn("pip install", result.stderr)
+        self.assertIn("requirements.txt", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / "bot.py"
+            copied.write_bytes((ROOT / "discord_bot" / "bot.py").read_bytes())
+            result = subprocess.run([sys.executable, "-S", str(copied)], cwd=directory,
+                                    env=environment, capture_output=True, text=True, timeout=5)
+        self.assertIn("discord.py>=2.4,<3", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_windows_launcher_installs_for_the_selected_python(self):
+        script = (ROOT / "discord_bot" / "start-bot.bat").read_text(encoding="utf-8")
+        self.assertIn('set "PYTHON=py -3"', script)
+        self.assertIn('set "PYTHON=python"', script)
+        self.assertIn('%PYTHON% -m pip install --disable-pip-version-check -r "%SCRIPT_DIR%requirements.txt"', script)
+        self.assertIn('%PYTHON% -m pip install --disable-pip-version-check "discord.py>=2.4,<3"', script)
+        self.assertIn('%PYTHON% "%SCRIPT_DIR%bot.py"', script)
+
     def test_channel_names_and_routing(self):
         self.assertEqual(channel_slug("📥・game-logs"), "game-logs")
         self.assertEqual(channel_slug("🧾 LOGS"), "logs")

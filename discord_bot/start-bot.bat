@@ -15,11 +15,26 @@ echo Python 3.10 or newer is required.
 pause
 exit /b 1
 :run_py
-py -3 "%SCRIPT_DIR%bot.py"
-goto finished
+set "PYTHON=py -3"
+goto dependencies
 :run_python
-python "%SCRIPT_DIR%bot.py"
-:finished
+set "PYTHON=python"
+:dependencies
+%PYTHON% -c "import sys, discord, aiohttp; from discord import app_commands; version=getattr(discord, 'version_info', (0, 0)); sys.exit(0 if (2, 4) <= tuple(version[:2]) < (3, 0) else 1)" >nul 2>nul
+if not errorlevel 1 goto start
+echo Installing Discord bot dependencies with the selected Python interpreter...
+if exist "%SCRIPT_DIR%requirements.txt" (
+  %PYTHON% -m pip install --disable-pip-version-check -r "%SCRIPT_DIR%requirements.txt"
+) else (
+  %PYTHON% -m pip install --disable-pip-version-check "discord.py>=2.4,<3"
+)
+if errorlevel 1 (
+  echo Dependency installation failed. Check the pip error above and your internet connection.
+  pause
+  exit /b 1
+)
+:start
+%PYTHON% "%SCRIPT_DIR%bot.py"
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" pause
 exit /b %RESULT%

@@ -4,11 +4,20 @@ import asyncio
 import hmac
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 
-import discord
-from aiohttp import web
-from discord import app_commands
+try:
+    import discord
+    from aiohttp import web
+    from discord import app_commands
+except ImportError as error:
+    requirements = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    if os.path.isfile(requirements):
+        install = f'"{sys.executable}" -m pip install -r "{requirements}"'
+    else:
+        install = f'"{sys.executable}" -m pip install "discord.py>=2.4,<3"'
+    raise SystemExit(f"Missing Discord bot dependency ({error}). Install it with this Python interpreter:\n  {install}\nThen restart the bot.") from None
 
 try:
     from .events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
