@@ -32,10 +32,10 @@ class ClientTests(unittest.TestCase):
         import clr
         clr.AddReference(loader)
         clr.AddReference(str(ROOT / "client" / "ReaveCommunity.Client.dll"))
-        from ReaveCommunity.Client import CommunityClient, DesktopControls, DesktopInput, GameDiagnostics, Json, Pose, Protocol, Settings
+        from ReaveCommunity.Client import AccountScreen, AccountStorage, CommunityClient, DesktopControls, DesktopInput, GameDiagnostics, Json, Pose, Protocol, Settings
         from System import Action, Array, DateTime, Object, String
         from System.Collections.Generic import Dictionary
-        cls.CommunityClient, cls.DesktopControls, cls.DesktopInput, cls.GameDiagnostics, cls.Json, cls.Pose, cls.Protocol, cls.Settings = CommunityClient, DesktopControls, DesktopInput, GameDiagnostics, Json, Pose, Protocol, Settings
+        cls.AccountScreen, cls.AccountStorage, cls.CommunityClient, cls.DesktopControls, cls.DesktopInput, cls.GameDiagnostics, cls.Json, cls.Pose, cls.Protocol, cls.Settings = AccountScreen, AccountStorage, CommunityClient, DesktopControls, DesktopInput, GameDiagnostics, Json, Pose, Protocol, Settings
         cls.Action, cls.Array, cls.DateTime, cls.Object, cls.String, cls.Dictionary = Action, Array, DateTime, Object, String, Dictionary
 
     def port(self):
@@ -63,7 +63,7 @@ class ClientTests(unittest.TestCase):
 
     def test_compiled_client_connects_and_relays(self):
         port = self.port()
-        process = subprocess.Popen([sys.executable, str(ROOT / "server" / "reave_server.py"), "--host", "127.0.0.1", "--port", str(port), "--token", "secret"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        process = subprocess.Popen([sys.executable, str(ROOT / "server" / "reave_server.py"), "--host", "127.0.0.1", "--port", str(port), "--token", "secret", "--accounts-db", ":memory:"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         client = None
         peer = None
         try:
@@ -112,7 +112,7 @@ class ClientTests(unittest.TestCase):
         receiver = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=receiver.serve_forever, daemon=True); thread.start()
         port = self.port(); env = os.environ.copy(); env.update({"REAVE_EVENTS_ENABLED": "1", "REAVE_EVENTS_TOKEN": ""})
-        process = subprocess.Popen([sys.executable, str(ROOT / "server" / "reave_server.py"), "--host", "127.0.0.1", "--port", str(port), "--events-url", f"http://127.0.0.1:{receiver.server_port}/events", "--online-interval", "0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        process = subprocess.Popen([sys.executable, str(ROOT / "server" / "reave_server.py"), "--host", "127.0.0.1", "--port", str(port), "--events-url", f"http://127.0.0.1:{receiver.server_port}/events", "--online-interval", "0", "--accounts-db", ":memory:"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         client = None
         try:
             startup = process.stdout.readline()
@@ -347,6 +347,82 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("secret", result)
         self.assertNotIn("hidden", result)
         self.assertNotIn("hidden", self.GameDiagnostics.Sanitize('REAVE_EVENTS_TOKEN=hidden {"token":"hidden"}'))
+        self.assertNotIn("account-secret", self.GameDiagnostics.Sanitize('session=account-secret link_code=ABCDE-FGHIJ'))
+
+    def test_account_screen_validation_masking_and_local_session(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.json"
+            storage = self.AccountStorage(str(path), "127.0.0.1", 7777)
+            storage.Save("Jay", "saved-session-token")
+            self.assertIn("Jay", path.read_text())
+            self.assertNotIn("password", path.read_text())
+            restored = self.AccountStorage(str(path), "127.0.0.1", 7777)
+            self.assertEqual(restored.Username, "Jay")
+            self.assertEqual(restored.Session, "saved-session-token")
+            self.assertEqual(self.AccountStorage(str(path), "other-host", 7777).Session, "")
+            screen = self.AccountScreen(None, restored)
+            self.assertTrue(screen.Visible)
+            screen.Click("switch")
+            self.assertEqual(screen.Mode, "register")
+            screen.SetField("username", "Jay")
+            screen.SetField("password", "correct horse")
+            screen.SetField("confirm", "wrong")
+            screen.Submit("register")
+            self.assertTrue(screen.Error)
+            self.assertIn("do not match", screen.Message)
+            self.assertTrue(any(item.Id == "password" and "*" in item.Text and "correct" not in item.Text for item in screen.Items()))
+            screen.SetField("confirm", "correct horse")
+            screen.Click("remember")
+            self.assertFalse(screen.Remember)
+            self.assertFalse(path.exists())
+
+    def test_compiled_client_account_register_link_and_resume(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            port = self.port(); database = Path(directory) / "accounts.sqlite3"; session = Path(directory) / "session.json"
+            env = os.environ.copy(); env["REAVE_EVENTS_ENABLED"] = "0"
+            process = subprocess.Popen([sys.executable, str(ROOT / "server" / "reave_server.py"), "--host", "127.0.0.1", "--port", str(port), "--accounts-db", str(database)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+            client = None
+            try:
+                startup = process.stdout.readline()
+                while "listening" not in startup and startup:
+                    startup = process.stdout.readline()
+                self.assertIn("listening", startup)
+                settings = self.Settings(); settings.Host = "127.0.0.1"; settings.Port = port; settings.Name = "Guest"; settings.Diagnostics = False
+                client = self.CommunityClient(settings, self.Action[self.String](lambda value: None), self.Action[self.String](lambda value: None))
+                storage = self.AccountStorage(str(session), "127.0.0.1", port)
+                screen = self.AccountScreen(client, storage); client.Start(); self.wait(lambda: client.Connected)
+                screen.Click("switch"); screen.SetField("username", "Jay"); screen.SetField("password", "correct horse"); screen.SetField("confirm", "correct horse"); screen.Click("register")
+                def registered(): screen.Poll(); return screen.SignedIn
+                self.wait(registered)
+                self.assertEqual(screen.Username, "Jay")
+                self.assertTrue(session.exists())
+                screen.Click("discord")
+                def code_ready(): screen.Poll(); return len(screen.LinkCode) > 0
+                self.wait(code_ready)
+                link_peer = socket.create_connection(("127.0.0.1", port), timeout=3); link_peer.settimeout(3)
+                try:
+                    hello = self.read(link_peer)
+                    self.send(link_peer, {"type": "discord_link", "code": screen.LinkCode, "discord_id": "123456789012345678", "discord_name": "Jay#1234"})
+                    self.assertTrue(self.read(link_peer)["ok"])
+                finally:
+                    link_peer.close()
+                screen.Click("refresh")
+                def linked(): screen.Poll(); return len(screen.DiscordId) > 0
+                self.wait(linked)
+                self.assertEqual(screen.DiscordName, "Jay#1234")
+                client.Stop(); client = None
+                client = self.CommunityClient(settings, self.Action[self.String](lambda value: None), self.Action[self.String](lambda value: None))
+                restored = self.AccountScreen(client, self.AccountStorage(str(session), "127.0.0.1", port)); client.Start()
+                def resumed(): restored.Poll(); return restored.SignedIn
+                self.wait(resumed)
+                self.assertEqual(restored.Username, "Jay")
+                self.assertEqual(restored.DiscordId, "123456789012345678")
+                self.assertFalse(restored.Visible)
+            finally:
+                if client is not None: client.Stop()
+                process.terminate(); process.wait(timeout=5); process.stdout.close()
 
     def test_json_and_proof(self):
         value = self.Json.ParseObject('{"name":"A\\nB","n":1.5,"ok":true}')

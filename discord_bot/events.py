@@ -23,7 +23,7 @@ LEVELS = {"debug", "info", "warning", "error"}
 
 _WINDOWS_USER = re.compile(r"(?i)([A-Z]:\\Users\\)[^\\/:]+")
 _UNIX_USER = re.compile(r"(?i)(/home/)[^/\s:]+")
-_SECRET = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)")
+_SECRET = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key|session|link[_-]?code))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)")
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _URL = re.compile(r"(?i)\bhttps?://[^\s<>\"']+")
 _IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")

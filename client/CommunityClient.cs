@@ -19,6 +19,9 @@ namespace ReaveCommunity.Client
         private readonly Dictionary<int, Peer> peers = new Dictionary<int, Peer>();
         private readonly Queue<Dictionary<string, object>> diagnostics = new Queue<Dictionary<string, object>>();
         private readonly Queue<Dictionary<string, object>> urgentDiagnostics = new Queue<Dictionary<string, object>>();
+        private readonly Queue<Dictionary<string, object>> accountRequests = new Queue<Dictionary<string, object>>();
+        private readonly Queue<Dictionary<string, object>> accountResponses = new Queue<Dictionary<string, object>>();
+        private readonly Dictionary<string, string> accountPending = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly ManualResetEvent stopEvent = new ManualResetEvent(false);
         private readonly UTF8Encoding utf8 = new UTF8Encoding(false, true);
         private TcpClient socket;
@@ -27,7 +30,9 @@ namespace ReaveCommunity.Client
         private bool started, diagnosticsWarned;
         private string state = "disabled";
         private string lastError = "";
-        private int identifier;
+        private int identifier, accountRequestId;
+        private bool accountsAvailable, accountsRequired, transportReady, accountAuthenticated;
+        private string accountSession = "", accountName = "";
         private Pose latestPose;
         private bool hasPose;
 
@@ -39,6 +44,30 @@ namespace ReaveCommunity.Client
         public int Id { get { lock (gate) return identifier; } }
         public int PeerCount { get { lock (gate) return peers.Count; } }
         public bool Connected { get { lock (gate) return state == "joined"; } }
+        public bool AccountsAvailable { get { lock (gate) return accountsAvailable; } }
+        public bool AccountsRequired { get { lock (gate) return accountsRequired; } }
+        public bool TransportReady { get { lock (gate) return transportReady; } }
+        public bool AccountAuthenticated { get { lock (gate) return accountAuthenticated; } }
+        public string AccountName { get { lock (gate) return accountName; } }
+
+        public string RequestAccount(string operation, string username = "", string password = "", string session = "")
+        {
+            if (operation != "register" && operation != "login" && operation != "resume" && operation != "link_code" && operation != "profile" && operation != "logout") return "";
+            lock (gate)
+            {
+                if (accountRequests.Count >= 8) return "";
+                string request = (++accountRequestId).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var message = Protocol.Message("account"); message["operation"] = operation; message["request"] = request;
+                if (operation == "register" || operation == "login") { message["username"] = username ?? ""; message["password"] = password ?? ""; }
+                else message["session"] = session ?? "";
+                accountRequests.Enqueue(message); return request;
+            }
+        }
+
+        public void SetAccountSession(string session) { lock (gate) accountSession = session ?? ""; }
+
+        public Dictionary<string, object> TakeAccount()
+        { lock (gate) return accountResponses.Count == 0 ? null : accountResponses.Dequeue(); }
 
         public Peer[] Snapshot()
         { lock (gate) { var result = new Peer[peers.Count]; peers.Values.CopyTo(result, 0); return result; } }
@@ -142,7 +171,8 @@ namespace ReaveCommunity.Client
                 var stream = client.GetStream(); stream.WriteTimeout = 5000;
                 var reader = new FrameReader(utf8);
                 DateTime start = DateTime.UtcNow, lastPing = DateTime.UtcNow, lastPose = DateTime.MinValue, lastDiagnostic = DateTime.MinValue;
-                bool hello = false, events = false;
+                bool hello = false, events = false, required = false, available = false, autoResume = false;
+                string nonce = "";
                 while (running)
                 {
                     string frame = reader.Read(stream, client);
@@ -154,11 +184,16 @@ namespace ReaveCommunity.Client
                         {
                             if (hello) throw new IOException("duplicate hello");
                             if (Protocol.GetInt(message, "protocol") != Protocol.Version) throw new IOException("protocol mismatch (server and client versions differ)");
-                            string nonce = Protocol.GetString(message, "nonce");
+                            nonce = Protocol.GetString(message, "nonce");
                             if (nonce.Length != 32) throw new IOException("invalid server challenge");
-                            var join = Protocol.Message("join"); join["protocol"] = Protocol.Version; join["name"] = settings.Name.Trim(); join["room"] = settings.Room; join["version"] = Protocol.ClientVersion;
-                            if (!string.IsNullOrEmpty(settings.Token)) join["proof"] = Protocol.Proof(settings.Token, nonce);
-                            Write(stream, join); hello = true;
+                            object capability; available = message.TryGetValue("accounts", out capability) && capability is bool && (bool)capability;
+                            required = available && message.TryGetValue("accounts_required", out capability) && capability is bool && (bool)capability;
+                            string saved;
+                            lock (gate) { accountsAvailable = available; accountsRequired = required; transportReady = true; accountAuthenticated = false; accountName = ""; saved = accountSession; }
+                            hello = true;
+                            if (available && !string.IsNullOrEmpty(saved)) { autoResume = true; RequestAccount("resume", "", "", saved); }
+                            if (!required) SendJoin(stream, nonce);
+                            else SetState("login", "");
                         }
                         else if (type == "welcome")
                         {
@@ -177,6 +212,26 @@ namespace ReaveCommunity.Client
                                 if (events) log("Game diagnostics: forwarding through the community relay; Discord delivery depends on the bot and private channel setup.");
                                 else warning("Game diagnostics: relay forwarding is unavailable or disabled. Update the relay and check its Discord event receiver; logs remain local.");
                             }
+                        }
+                        else if (type == "account")
+                        {
+                            string request = Protocol.GetString(message, "request"), operation;
+                            lock (gate) { if (!accountPending.TryGetValue(request, out operation)) operation = ""; else accountPending.Remove(request); }
+                            if (operation.Length == 0) continue;
+                            message["operation"] = operation;
+                            bool ok = message.TryGetValue("ok", out object success) && success is bool && (bool)success;
+                            if (ok && (operation == "register" || operation == "login" || operation == "resume"))
+                            {
+                                var result = message.TryGetValue("result", out object data) ? data as IDictionary<string, object> : null;
+                                if (result != null)
+                                {
+                                    lock (gate) { accountAuthenticated = true; accountName = Protocol.GetString(result, "username"); }
+                                    if (required && !joined) SendJoin(stream, nonce);
+                                }
+                            }
+                            if (ok && operation == "logout") lock (gate) { accountAuthenticated = false; accountName = ""; }
+                            lock (gate) if (accountResponses.Count < 32) accountResponses.Enqueue(message);
+                            if (!ok && operation == "resume" && autoResume) autoResume = false;
                         }
                         else if (type == "joined")
                         {
@@ -199,11 +254,12 @@ namespace ReaveCommunity.Client
                         else if (type == "error") { string reason = Protocol.GetString(message, "reason", "unknown server error"); throw new IOException("server: " + reason); }
                         else if (type.Length != 0) { warning("Ignored unknown server message: " + type); }
                     }
-                    if (!joined && (DateTime.UtcNow - start).TotalSeconds >= 10) throw new TimeoutException("server did not accept the join within 10 seconds");
+                    if (hello) FlushAccounts(stream, nonce, available);
+                    if (!joined && !required && (DateTime.UtcNow - start).TotalSeconds >= 10) throw new TimeoutException("server did not accept the join within 10 seconds");
+                    if (hello && (joined || required) && (DateTime.UtcNow - lastPing).TotalSeconds >= 8) { Write(stream, Protocol.Message("ping")); lastPing = DateTime.UtcNow; }
                     if (joined)
                     {
                         if (events && settings.Diagnostics) FlushDiagnostics(stream, ref lastDiagnostic);
-                        if ((DateTime.UtcNow - lastPing).TotalSeconds >= 8) { Write(stream, Protocol.Message("ping")); lastPing = DateTime.UtcNow; }
                         if ((DateTime.UtcNow - lastPose).TotalMilliseconds >= 1000.0 / settings.SendHz)
                         {
                             Pose pose; bool send; lock (gate) { pose = latestPose; send = hasPose; }
@@ -228,6 +284,31 @@ namespace ReaveCommunity.Client
             }
         }
 
+        private void SendJoin(NetworkStream stream, string nonce)
+        {
+            var join = Protocol.Message("join"); join["protocol"] = Protocol.Version; join["name"] = settings.Name.Trim(); join["room"] = settings.Room; join["version"] = Protocol.ClientVersion;
+            if (!string.IsNullOrEmpty(settings.Token)) join["proof"] = Protocol.Proof(settings.Token, nonce);
+            Write(stream, join);
+        }
+
+        private void FlushAccounts(NetworkStream stream, string nonce, bool available)
+        {
+            Dictionary<string, object> message = null;
+            lock (gate) if (accountRequests.Count > 0) message = accountRequests.Dequeue();
+            if (message == null) return;
+            string operation = Protocol.GetString(message, "operation"), request = Protocol.GetString(message, "request");
+            if (!available)
+            {
+                var response = Protocol.Message("account"); response["request"] = request; response["operation"] = operation; response["ok"] = false; response["error"] = "accounts_disabled"; response["message"] = "This relay does not support accounts. Update the relay to use the login screen.";
+                lock (gate) if (accountResponses.Count < 32) accountResponses.Enqueue(response);
+                return;
+            }
+            if (!string.IsNullOrEmpty(settings.Token)) message["proof"] = Protocol.Proof(settings.Token, nonce);
+            lock (gate) accountPending[request] = operation;
+            try { Write(stream, message); }
+            catch (Exception) { lock (gate) accountPending.Remove(request); throw; }
+        }
+
         private void Write(NetworkStream stream, Dictionary<string, object> message)
         {
             string text = Json.Stringify(message) + "\n"; byte[] bytes = utf8.GetBytes(text);
@@ -242,7 +323,19 @@ namespace ReaveCommunity.Client
             if (changed && value == "reconnecting" && !string.IsNullOrEmpty(error)) warning("Disconnected: " + error + ". Retrying.");
         }
 
-        private void ClearConnection() { lock (gate) { identifier = 0; peers.Clear(); } }
+        private void ClearConnection()
+        {
+            lock (gate)
+            {
+                identifier = 0; peers.Clear(); transportReady = false; accountsAvailable = false; accountsRequired = false; accountAuthenticated = false; accountName = "";
+                foreach (KeyValuePair<string, string> item in accountPending)
+                {
+                    var response = Protocol.Message("account"); response["request"] = item.Key; response["operation"] = item.Value; response["ok"] = false; response["error"] = "disconnected"; response["message"] = "The relay disconnected. Please try again.";
+                    if (accountResponses.Count < 32) accountResponses.Enqueue(response);
+                }
+                accountPending.Clear();
+            }
+        }
         private void CloseSocket() { lock (socketGate) { if (socket != null) try { socket.Close(); } catch (Exception) { } } }
         private static string SafeError(Exception error)
         {

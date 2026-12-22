@@ -47,7 +47,7 @@ namespace ReaveCommunity.Client
             catch (Exception) { return false; }
         }
 
-        private object CameraTransform()
+        internal object CameraTransform()
         {
             if (cameraType == null || cameraTransform == null) return null;
             object camera = null;
@@ -331,7 +331,7 @@ namespace ReaveCommunity.Client
         }
         private static bool HasPeer(Peer[] peers, int id) { foreach (Peer peer in peers) if (peer != null && peer.Id == id) return true; return false; }
 
-        private void Ensure()
+        internal void Ensure()
         {
             if (initialized || DateTime.UtcNow < nextTry) return; nextTry = DateTime.UtcNow.AddSeconds(2);
             try
@@ -397,7 +397,7 @@ namespace ReaveCommunity.Client
             catch (Exception) { hudAvailable = false; }
         }
 
-        private static Type Find(string name, params string[] assemblies)
+        internal static Type Find(string name, params string[] assemblies)
         {
             foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
             {

@@ -21,8 +21,10 @@ except ImportError as error:
 
 try:
     from .events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
+    from .account_link import LinkError, link as link_account
 except ImportError:
     from events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
+    from account_link import LinkError, link as link_account
 
 EMBER = discord.Colour(0xB3261E)
 LEAD, TEAM, MOD = "👑 Revival Lead", "⚒️ Restoration Team", "🛡️ Warden"
@@ -118,6 +120,15 @@ class RoleMenu(discord.ui.View):
         self.add_item(RoleSelect("pings", "Your pings", PINGS))
 
 
+class LinkAccount(discord.ui.Modal, title="Link your Reave account"):
+    code = discord.ui.TextInput(label="Code shown in the game", min_length=10, max_length=11, placeholder="ABCDE-FGHIJ")
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await link_reply(interaction.user, self.code.value)
+        await interaction.followup.send(result, ephemeral=True)
+
+
 class Application(discord.ui.Modal, title="Join the Restoration"):
     skill = discord.ui.TextInput(label="What can you do?", max_length=200)
     why = discord.ui.TextInput(label="Why do you want to help?", style=discord.TextStyle.paragraph, max_length=900)
@@ -175,6 +186,14 @@ class Ticket(discord.ui.View):
 
 
 VIEWS = {"📜・rules": Oath, "🎭・pick-roles": RoleMenu, "🤝・join-the-team": Apply, "🎫・support": Ticket}
+
+
+async def link_reply(user, code):
+    try:
+        username = await link_account(code, str(user.id), str(user))
+    except LinkError as error:
+        return str(error)
+    return f"Discord linked to Reave account **{sanitize(username, 24)}**. Your account and link are saved."
 
 
 def find_text(channels, name):
@@ -367,7 +386,31 @@ class Bot(discord.Client):
             await self.publish_local(guild, {"type": "bot_log", "source": "discord-bot", "message": "Discord bot online."})
 
     async def on_message(self, message: discord.Message):
-        if message.guild is None or message.author.bot or message.content.strip().casefold() != "!setupupdate":
+        if message.author.bot:
+            return
+        content = message.content.strip()
+        if content.casefold() == "!link" or content.casefold().startswith("!link "):
+            if message.guild is not None:
+                if content.casefold() != "!link":
+                    try:
+                        await message.delete()
+                    except discord.HTTPException:
+                        pass
+                try:
+                    await message.channel.send(content="Use /link privately, or DM me `!link CODE`. Do not post link codes in public channels.", allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    pass
+                return
+            if content.casefold() == "!link":
+                result = "Generate a code in the Reave account screen, then DM me `!link CODE`."
+            else:
+                result = await link_reply(message.author, content[5:].strip())
+            try:
+                await message.channel.send(content=result, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+            return
+        if message.guild is None or content.casefold() != "!setupupdate":
             return
         result = await self.update_setup(message.guild, message.author)
         try:
@@ -593,6 +636,11 @@ async def setupupdate(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     text = await bot.update_setup(interaction.guild, interaction.user)
     await interaction.followup.send(text, ephemeral=True)
+
+
+@bot.tree.command(name="link", description="Link your Discord account to your Reave community account")
+async def link(interaction: discord.Interaction):
+    await interaction.response.send_modal(LinkAccount())
 
 
 @bot.tree.command(name="online", description="Show the latest community relay player count (developers only)")

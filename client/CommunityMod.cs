@@ -11,6 +11,8 @@ namespace ReaveCommunity.Client
         private UnityBridge bridge;
         private DesktopControls desktop;
         private GameDiagnostics diagnostics;
+        private AccountScreen account;
+        private AccountVisuals accountVisuals;
         private readonly List<string> earlyWarnings = new List<string>();
         private DateTime lastSample = DateTime.MinValue, lastDesktop = DateTime.MinValue;
         private bool hudWarning, closed, runtimeMode, cameraWarning, xrDisabled, forwarding;
@@ -21,6 +23,8 @@ namespace ReaveCommunity.Client
             settings = Settings.Load(path, Warning);
             bridge = new UnityBridge(Warning);
             client = new CommunityClient(settings, Info, Warning);
+            account = new AccountScreen(client, new AccountStorage(AccountStorage.DefaultPath(), settings.Host, settings.Port, Warning));
+            accountVisuals = new AccountVisuals(bridge, Warning);
             forwarding = settings.Diagnostics && !string.Equals(Environment.GetEnvironmentVariable("REAVE_LAUNCHER_LOGS"), "1", StringComparison.Ordinal);
             foreach (string early in earlyWarnings) SendClientDiagnostic("warning", early);
             earlyWarnings.Clear();
@@ -59,6 +63,9 @@ namespace ReaveCommunity.Client
         public override void OnUpdate()
         {
             if (client == null || bridge == null || closed) return;
+            if (account != null) account.Poll();
+            if (accountVisuals != null && account != null)
+            { if (settings.DesktopMode) { if (accountVisuals.ToggleKey()) account.Toggle(); } else accountVisuals.Update(account); }
             if (client.Connected && (DateTime.UtcNow - lastSample).TotalMilliseconds >= 1000.0 / settings.SendHz)
             {
                 Pose pose; if (bridge.TryPose(out pose)) client.UpdatePose(pose);
@@ -85,16 +92,19 @@ namespace ReaveCommunity.Client
 
         public override void OnGUI()
         {
-            if (client == null || bridge == null || !settings.ShowHud || closed) return;
+            if (client == null || bridge == null || closed) return;
+            if (accountVisuals != null && account != null && (settings.DesktopMode || !accountVisuals.WorldAvailable)) accountVisuals.DrawIMGUI(account);
+            if (!settings.ShowHud) return;
             string text = "Reave Community | " + client.State + " | room " + settings.Room + " | " + client.PeerCount + " peer(s)\n" + settings.Host + ":" + settings.Port + " | markers " + (settings.ShowMarkers ? "on" : "off");
             if (settings.DesktopMode) text += runtimeMode ? "\nDesktop headset | 1 body | 3 hands | F1 controls" : "\nFlat fallback | 1 body | 3 hands | 0 reset hands\nWASD / IJKL: hands | right mouse: look";
             if (settings.DesktopMode) text += "\nCommunity relay only | original login not replaced";
+            if (account != null && account.SignedIn) text += "\nAccount: " + account.Username + (account.DiscordId.Length > 0 ? " | Discord linked" : "");
             string error = client.LastError; if (error.Length > 0) text += "\n" + (error.Length > 70 ? error.Substring(0, 67) + "..." : error);
             if (!bridge.DrawHud(text, settings.DesktopMode) && !hudWarning) { hudWarning = true; Info("Unity IMGUI is unavailable; connection status is also written to the MelonLoader log."); }
         }
 
-        public override void OnSceneWasLoaded(int buildIndex, string sceneName) { if (bridge != null) bridge.Clear(); if (desktop != null) desktop = new DesktopControls(); }
-        public override void OnSceneWasUnloaded(int buildIndex, string sceneName) { if (bridge != null) bridge.Clear(); if (desktop != null) desktop = new DesktopControls(); }
+        public override void OnSceneWasLoaded(int buildIndex, string sceneName) { if (bridge != null) bridge.Clear(); if (accountVisuals != null) accountVisuals.Clear(); if (desktop != null) desktop = new DesktopControls(); Info("Unity scene loaded: " + sceneName + " (#" + buildIndex + ")."); }
+        public override void OnSceneWasUnloaded(int buildIndex, string sceneName) { if (bridge != null) bridge.Clear(); if (accountVisuals != null) accountVisuals.Clear(); if (desktop != null) desktop = new DesktopControls(); Info("Unity scene unloaded: " + sceneName + " (#" + buildIndex + ")."); }
         public override void OnApplicationQuit() { Shutdown(); }
         public override void OnDeinitializeMelon() { Shutdown(); }
 
@@ -102,7 +112,7 @@ namespace ReaveCommunity.Client
         {
             if (closed) return; closed = true;
             if (diagnostics != null) diagnostics.Stop();
-            if (client != null) client.Stop(); if (bridge != null) bridge.Clear();
+            if (client != null) client.Stop(); if (bridge != null) bridge.Clear(); if (accountVisuals != null) accountVisuals.Clear();
         }
         private void Info(string text) { MelonLogger.Msg("[Reave Community] " + text); SendClientDiagnostic("info", text); }
         private void Warning(string text)

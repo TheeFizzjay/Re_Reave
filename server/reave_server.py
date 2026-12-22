@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import signal
+import sqlite3
 import sys
 import time
 import urllib.error
@@ -24,8 +25,13 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+try:
+    from .accounts import AccountError, AccountStore
+except ImportError:
+    from accounts import AccountError, AccountStore
+
 PROTOCOL = 1
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_PORT = 7777
 MAX_LINE = 4096
 ROOM_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -50,7 +56,7 @@ def safe_event_text(value: Any, maximum: int = 2000) -> str:
     text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\/:]+", r"\1<user>", text)
     text = re.sub(r"(?i)(/home/)[^/\s:]+", r"\1<user>", text)
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
-    text = re.sub(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key|session|link[_-]?code))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)", r"\1\2[REDACTED]", text)
     text = re.sub(r"(?i)\bhttps?://[^\s<>\"']+", lambda match: match.group(0).split("://", 1)[0] + "://" + match.group(0).split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1] + "/[path-redacted]", text)
     text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", lambda match: match.group(0) if match.group(0) in {"127.0.0.1", "0.0.0.0"} else "[IP]", text)
     text = re.sub(r"(?<![\w:])(?:(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}|[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?![\w:])", lambda match: match.group(0) if match.group(0) in {"::1", "::"} else "[IPv6]", text, flags=re.I)
@@ -127,7 +133,7 @@ class EventSink:
 
     def post(self, event: dict[str, Any]) -> None:
         data = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        headers = {"Content-Type": "application/json", "User-Agent": "ReaveCommunity-Relay/1.3"}
+        headers = {"Content-Type": "application/json", "User-Agent": "ReaveCommunity-Relay/1.2"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         request = urllib.request.Request(self.url, data=data, method="POST", headers=headers)
@@ -251,10 +257,14 @@ class Peer:
     identifier: int
     nonce: str = field(default_factory=lambda: secrets.token_hex(16))
     name: str = ""
+    guest_name: str = ""
     room: str = ""
+    account_id: Optional[int] = None
+    account_username: str = ""
     scene: Optional[str] = None
     pose: Optional[dict[str, float]] = None
     joined: bool = False
+    authenticated: bool = False
     leave_reason: str = "disconnected"
     last_seen: float = field(default_factory=time.monotonic)
     last_ping: float = field(default_factory=time.monotonic)
@@ -264,6 +274,8 @@ class Peer:
     message_count: int = 0
     event_window: float = field(default_factory=time.monotonic)
     event_count: int = 0
+    account_window: float = field(default_factory=time.monotonic)
+    account_count: int = 0
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def public(self) -> dict[str, Any]:
@@ -276,6 +288,13 @@ class Peer:
 
     def rate_limit(self, kind: str) -> None:
         now = time.monotonic()
+        if kind == "account":
+            if now - self.account_window >= 10:
+                self.account_window, self.account_count = now, 0
+            self.account_count += 1
+            if self.account_count > 12:
+                raise ProtocolError("account_rate_limit")
+            return
         if kind == "event":
             if now - self.event_window >= 10:
                 self.event_window, self.event_count = now, 0
@@ -299,7 +318,8 @@ class Peer:
 
 class CommunityServer:
     def __init__(self, host: str = "0.0.0.0", port: int = DEFAULT_PORT, max_players: int = 16,
-                 token: str = "", timeout: int = 30, events: Optional[EventSink] = None, online_interval: int = 60):
+                 token: str = "", timeout: int = 30, events: Optional[EventSink] = None, online_interval: int = 60,
+                 accounts: Optional[AccountStore] = None, require_accounts: bool = False, link_token: str = ""):
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
         if not 1 <= max_players <= 64:
@@ -308,6 +328,8 @@ class CommunityServer:
             raise ValueError("timeout must be at least 10 seconds")
         if len(token) > 128:
             raise ValueError("token must be at most 128 characters")
+        if len(link_token) > 128:
+            raise ValueError("link token must be at most 128 characters")
         if online_interval < 0:
             raise ValueError("online interval cannot be negative")
         self.host = host
@@ -316,6 +338,9 @@ class CommunityServer:
         self.token = token
         self.timeout = timeout
         self.events = events if events is not None else EventSink(enabled=False)
+        self.accounts = accounts
+        self.require_accounts = require_accounts
+        self.link_token = link_token
         self.online_interval = online_interval
         self.online_task: Optional[asyncio.Task] = None
         self.peers: dict[int, Peer] = {}
@@ -364,14 +389,21 @@ class CommunityServer:
             supplied = message.get("proof")
             if not isinstance(supplied, str) or not hmac.compare_digest(supplied, proof(self.token, peer.nonce)):
                 raise ProtocolError("bad_token")
+        peer.authenticated = True
         name = clean_text(message.get("name"), 24, label="name")
         room = room_name(message.get("room", "lobby"))
+        if self.require_accounts and self.accounts is not None and not peer.account_id:
+            raise ProtocolError("account_required")
+        if peer.account_id:
+            name = peer.account_username
         if len([p for p in self.peers.values() if p.joined]) >= self.max_players:
             raise ProtocolError("server_full")
+        peer.guest_name = name if not peer.account_id else peer.guest_name or clean_text(message.get("name"), 24, label="name")
         peer.name, peer.room, peer.joined = name, room, True
         peers = [p.public() for p in self.peers.values() if p.joined and p.room == room and p.identifier != peer.identifier]
         await self.send(peer, {"type": "welcome", "id": peer.identifier, "room": room,
-                               "max_players": self.max_players, "players": peers, "events": bool(self.events.enabled)})
+                               "max_players": self.max_players, "players": peers, "events": bool(self.events.enabled),
+                               "accounts": self.accounts is not None, "accounts_required": self.require_accounts and self.accounts is not None})
         await self.broadcast(room, {"type": "joined", "player": peer.public()}, exclude=peer.identifier)
         self.events.emit({"type": "join", "source": "relay", "name": name, "room": room,
                           "player_id": peer.identifier, "online": len([p for p in self.peers.values() if p.joined])})
@@ -425,11 +457,105 @@ class CommunityServer:
             event["trace_id"] = trace
         self.events.emit(event)
 
+    async def account(self, peer: Peer, message: dict[str, Any]) -> None:
+        operation = message.get("operation")
+        request = message.get("request")
+        if not isinstance(request, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", request):
+            raise ProtocolError("invalid_request")
+        if operation not in {"register", "login", "resume", "link_code", "profile", "logout"}:
+            raise ProtocolError("invalid_account_operation")
+        if self.accounts is None:
+            await self.send(peer, {"type": "account", "request": request, "ok": False, "error": "accounts_disabled", "message": "Accounts are disabled on this relay."})
+            return
+        if self.token and not peer.authenticated:
+            await self.send(peer, {"type": "account", "request": request, "ok": False, "error": "bad_token", "message": "The relay token is not configured correctly."})
+            return
+        try:
+            if operation in {"register", "login"}:
+                function = self.accounts.register if operation == "register" else self.accounts.login
+                result = await asyncio.to_thread(function, message.get("username"), message.get("password"))
+            elif operation == "resume":
+                result = await asyncio.to_thread(self.accounts.resume, message.get("session"))
+            elif operation == "profile":
+                result = await asyncio.to_thread(self.accounts.resume, message.get("session"))
+                result.pop("session", None)
+            elif operation == "link_code":
+                result = await asyncio.to_thread(self.accounts.link_code, message.get("session"))
+            else:
+                await asyncio.to_thread(self.accounts.logout, message.get("session"))
+                result = {}
+            if operation in {"register", "login", "resume"}:
+                peer.account_id, peer.account_username = result["id"], result["username"]
+                if peer.joined:
+                    await self.rename(peer, peer.account_username)
+            elif operation == "logout":
+                peer.account_id, peer.account_username = None, ""
+                if peer.joined and not self.require_accounts and peer.guest_name:
+                    await self.rename(peer, peer.guest_name)
+            await self.send(peer, {"type": "account", "request": request, "ok": True, "result": result})
+            if operation == "logout" and self.require_accounts and peer.joined:
+                peer.leave_reason = "logged_out"
+                peer.writer.close()
+        except AccountError as error:
+            await self.send(peer, {"type": "account", "request": request, "ok": False, "error": error.code, "message": error.message})
+        except (sqlite3.Error, OSError):
+            LOG.exception("Account storage failed")
+            await self.send(peer, {"type": "account", "request": request, "ok": False, "error": "account_unavailable", "message": "Account storage is unavailable. Please try again later."})
+
+    async def discord_link(self, peer: Peer, message: dict[str, Any]) -> None:
+        if self.link_token:
+            supplied = message.get("proof")
+            if not isinstance(supplied, str) or not hmac.compare_digest(supplied, proof(self.link_token, peer.nonce)):
+                await self.send(peer, {"type": "discord_link", "ok": False, "error": "bad_token", "message": "Discord link token is not configured correctly."})
+                return
+        elif not loopback_url("http://[" + peer.remote + "]" if ":" in peer.remote else "http://" + peer.remote):
+            await self.send(peer, {"type": "discord_link", "ok": False, "error": "link_token_required", "message": "Remote Discord linking requires REAVE_LINK_TOKEN on bot and relay."})
+            return
+        if self.accounts is None:
+            await self.send(peer, {"type": "discord_link", "ok": False, "error": "accounts_disabled", "message": "Accounts are disabled on this relay."})
+            return
+        try:
+            result = await asyncio.to_thread(self.accounts.link_discord, message.get("code"), message.get("discord_id"), message.get("discord_name", ""))
+            await self.send(peer, {"type": "discord_link", "ok": True, "username": result["username"]})
+        except AccountError as error:
+            await self.send(peer, {"type": "discord_link", "ok": False, "error": error.code, "message": error.message})
+        except (sqlite3.Error, OSError):
+            LOG.exception("Discord link storage failed")
+            await self.send(peer, {"type": "discord_link", "ok": False, "error": "account_unavailable", "message": "Account storage is unavailable. Please try again later."})
+
+    async def rename(self, peer: Peer, name: str) -> None:
+        if peer.name == name:
+            return
+        old = peer.name
+        peer.name = name
+        await self.broadcast(peer.room, {"type": "left", "id": peer.identifier, "name": old}, exclude=peer.identifier)
+        await self.broadcast(peer.room, {"type": "joined", "player": peer.public()}, exclude=peer.identifier)
+        self.emit_online()
+
     async def message(self, peer: Peer, message: dict[str, Any]) -> bool:
         kind = message.get("type")
         if not isinstance(kind, str):
             raise ProtocolError("invalid_message")
         peer.last_seen = time.monotonic()
+        if kind == "discord_link":
+            if peer.joined:
+                raise ProtocolError("invalid_message")
+            peer.rate_limit("account")
+            await self.discord_link(peer, message)
+            return False
+        if kind == "account":
+            if self.token and not peer.authenticated and message.get("proof") is not None:
+                supplied = message.get("proof")
+                if not isinstance(supplied, str) or not hmac.compare_digest(supplied, proof(self.token, peer.nonce)):
+                    request = message.get("request")
+                    await self.send(peer, {"type": "account", "request": request if isinstance(request, str) else "", "ok": False, "error": "bad_token", "message": "The relay token is not configured correctly."})
+                    return True
+                peer.authenticated = True
+            if not self.token:
+                peer.authenticated = True
+            peer.rate_limit("account")
+            await self.account(peer, message)
+            return True
         if kind == "pose":
             await self.pose(peer, message)
             return True
@@ -460,7 +586,8 @@ class CommunityServer:
                 await self.send(peer, {"type": "error", "reason": "server_full"})
                 return
             if not await self.send(peer, {"type": "hello", "protocol": PROTOCOL, "version": VERSION,
-                                          "nonce": peer.nonce}):
+                                          "nonce": peer.nonce, "accounts": self.accounts is not None,
+                                          "accounts_required": self.require_accounts and self.accounts is not None}):
                 return
             while not self.stopping:
                 now = time.monotonic()
@@ -470,8 +597,12 @@ class CommunityServer:
                         LOG.info("- %s (#%d) timed out", peer.name, peer.identifier)
                     return
                 if not peer.joined and now - peer.last_ping >= 10:
-                    await self.send(peer, {"type": "error", "reason": "join_timeout"})
-                    return
+                    if self.accounts is not None and self.require_accounts:
+                        await self.send(peer, {"type": "ping"})
+                        peer.last_ping = now
+                    else:
+                        await self.send(peer, {"type": "error", "reason": "join_timeout"})
+                        return
                 if peer.joined and now - peer.last_ping >= 10:
                     await self.send(peer, {"type": "ping"})
                     peer.last_ping = now
@@ -559,6 +690,9 @@ def arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     parser.add_argument("--events-url", default=os.environ.get("REAVE_EVENTS_URL", DEFAULT_EVENTS_URL), help="local Discord bot event receiver (default: http://127.0.0.1:8787/events)")
     parser.add_argument("--online-interval", type=int, default=60, help="seconds between Discord online snapshots; 0 disables periodic snapshots (default: 60)")
+    parser.add_argument("--accounts-db", default=os.environ.get("REAVE_ACCOUNTS_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "accounts.sqlite3")), help="SQLite community account database (default: server/data/accounts.sqlite3)")
+    parser.add_argument("--require-accounts", action="store_true", default=os.environ.get("REAVE_REQUIRE_ACCOUNTS", "0").strip().casefold() in {"1", "true", "yes", "on"}, help="require a community account before joining the relay (default: optional)")
+    parser.add_argument("--link-token", default=os.environ.get("REAVE_LINK_TOKEN", ""), help="private Discord linking token; required only when the bot connects from another machine")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
@@ -569,6 +703,8 @@ def arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error("--timeout must be at least 10")
     if len(args.token) > 128:
         parser.error("--token must be at most 128 characters")
+    if len(args.link_token) > 128:
+        parser.error("--link-token must be at most 128 characters")
     if args.online_interval < 0:
         parser.error("--online-interval cannot be negative")
     return args
@@ -584,7 +720,9 @@ async def main_async(args: argparse.Namespace) -> None:
         LOG.info("Discord event forwarding: %s (%s); direct VR clients can forward game diagnostics through this relay", args.events_url, "bearer token" if sink.token else "loopback, no token required")
     else:
         LOG.warning("Discord event forwarding is disabled; direct VR logs stay local. Set REAVE_EVENTS_ENABLED=1 and a loopback URL, or configure a remote URL and token.")
-    server = CommunityServer(args.host, args.port, args.max_players, args.token, args.timeout, sink, args.online_interval)
+    accounts = AccountStore(args.accounts_db)
+    server = CommunityServer(args.host, args.port, args.max_players, args.token, args.timeout, sink, args.online_interval, accounts, args.require_accounts, args.link_token)
+    LOG.info("Community accounts enabled; database: %s; login %s", args.accounts_db, "required to join" if args.require_accounts else "optional for existing relay clients")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     if sys.platform != "win32":
@@ -599,6 +737,7 @@ async def main_async(args: argparse.Namespace) -> None:
     finally:
         LOG.info("server stopped")
         await server.close()
+        accounts.close()
         if handler is not None:
             LOG.removeHandler(handler)
 
@@ -610,7 +749,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         asyncio.run(main_async(args))
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, sqlite3.Error) as error:
         LOG.error("cannot start server: %s", error)
         return 1
     return 0

@@ -52,7 +52,7 @@ def redact(text, maximum=4000):
     text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\/:]+", r"\1<user>", text)
     text = re.sub(r"(?i)(/home/)[^/\s:]+", r"\1<user>", text)
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
-    text = re.sub(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key|session|link[_-]?code))\b([\"']?\s*[:=]\s*[\"']?)([^\s,;\"']+)", r"\1\2[REDACTED]", text)
     text = re.sub(r"(?i)\bhttps?://[^\s<>\"']+", lambda match: match.group(0).split("://", 1)[0] + "://" + match.group(0).split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1] + "/[path-redacted]", text)
     text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", lambda match: match.group(0) if match.group(0) in {"127.0.0.1", "0.0.0.0"} else "[IP]", text)
     text = re.sub(r"(?<![\w:])(?:(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}|[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?![\w:])", lambda match: match.group(0) if match.group(0) in {"::1", "::"} else "[IPv6]", text, flags=re.I)

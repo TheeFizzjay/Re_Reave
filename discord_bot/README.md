@@ -1,6 +1,6 @@
 # Reave Revival Discord bot
 
-This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `!setupupdate` and `/setupupdate`, private developer logs, and a loopback-by-default event receiver for the community relay and optional developer launcher. Normal VR clients forward through the relay, not directly to Discord.
+This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `/link`, `!setupupdate` and `/setupupdate`, private developer logs, and a loopback-by-default event receiver for the community relay and optional developer launcher. Normal VR clients forward through the relay, not directly to Discord.
 
 ## Install
 
@@ -41,6 +41,7 @@ python3 discord_bot/bot.py
 - `/make` creates the original server layout and now also creates the developer log category. It is safe to rerun; it does not duplicate existing channels.
 - `!setupupdate` and `/setupupdate` are aliases for an existing server. They create missing log channels, repair their permissions, and do not recreate or alter your public/community/staff channels. Either is safe to rerun. The prefix command replies in the channel where it was sent; the slash command replies privately.
 - `/online` is developer-only and shows the latest relay snapshot; the same snapshot is kept up to date in `🟢・online-status`.
+- `/link` opens a private modal for the one-time code shown in the in-game account screen. Alternatively, DM the bot `!link CODE`. Do not post codes in public channels; public prefix commands are deleted when possible and are not processed. Codes expire in 10 minutes and can be used once.
 
 `/make`, `!setupupdate`, and `/setupupdate` require Discord Administrator permission. The bot needs permission to manage roles/channels and send embeds; it also needs View Channel and Send Messages where you type `!setupupdate`. Place its role above the Revival roles if Discord rejects role assignment. Discord server owners and users with Administrator can bypass channel permissions; other roles, including Warden unless they also have Restoration Team, cannot see the log category.
 
@@ -69,5 +70,7 @@ py -3 server/reave_server.py
 The relay emits joins, leaves, errors, startup/shutdown and an online snapshot every 60 seconds. `--online-interval 0` disables periodic snapshots; joins/leaves still update the status. Normal VR clients (v1.3.0+) send bounded, sanitized current-session `MelonLoader/Latest.log` and Unity `Player.log` diagnostics through their existing relay connection; v1.3.1 filters informational XR startup chatter and separates warnings from errors. Players need no Discord token, Python, firewall changes, or administrator privileges. The optional developer launcher forwards new lines and optional `--log-file PATH` files; it does not send old log files. Paths, IPs and tokens are redacted before forwarding and again by the bot.
 
 For a remote setup, set `REAVE_EVENTS_URL` on the relay to the bot receiver URL and set the same `REAVE_EVENTS_TOKEN` on **bot and relay only**. Bind the bot with `REAVE_EVENTS_HOST=0.0.0.0` only behind a trusted VPN or HTTPS reverse proxy; a non-loopback bind without a token is rejected. Plain HTTP outside loopback is not encrypted. The game and relay never need the Discord bot token; players never need the separate event token.
+
+Discord account linking uses a separate bot-to-relay TCP connection. The default is `127.0.0.1:7777` and needs no token when bot and relay are on the same PC. If they are on different machines, set `REAVE_RELAY_HOST`/`REAVE_RELAY_PORT` on the bot and the same private `REAVE_LINK_TOKEN` on bot and relay; use a trusted VPN/tunnel because the relay TCP connection is not encrypted. This token is separate from `DISCORD_TOKEN`, `REAVE_EVENTS_TOKEN`, and the player relay token. The relay stores the Discord ID/name with the community account; it never receives the Discord bot token.
 
 Run `!setupupdate` or `/setupupdate` to create private log channels. The bot queues up to 100 events and the latest online snapshot when channels are missing; rerunning setup flushes them. `http://127.0.0.1:8787/health` reports bot readiness, selected guild, and missing channels. If the bot is offline or returns an authentication/guild error, the relay/launcher warns in its console; gameplay continues and delivery is best-effort/bounded. The default developer launcher leaves Windows Firewall unchanged; explicit firewall options are optional and not required by VR players. The bot receives log lines and policy notices, not arbitrary network packets or unknown Alta API payloads.

@@ -80,6 +80,7 @@ class EventTests(unittest.TestCase):
         self.assertIn("::1", sanitize("loopback ::1"))
         self.assertIn("[IPv6]", sanitize("remote 2001:db8::1"))
         self.assertNotIn("hidden", sanitize('REAVE_EVENTS_TOKEN=hidden {"token":"hidden"}'))
+        self.assertNotIn("account-secret", sanitize('session=account-secret link_code=ABCDE-FGHIJ'))
 
     def test_validation_is_whitelisted(self):
         event = validate_event({"type": "online", "source": "relay", "online": 2, "max_players": 16,
@@ -316,6 +317,23 @@ if importlib.util.find_spec("discord"):
             self.assertTrue(command.default_permissions.administrator)
             self.assertIsNotNone(bot.tree.get_command("online"))
             self.assertIsNotNone(bot.tree.get_command("make"))
+            self.assertIsNotNone(bot.tree.get_command("link"))
+
+        async def test_link_code_is_private_in_dm_and_guild(self):
+            from discord_bot.bot import Bot, LinkAccount
+            instance = Bot(); channel = FakeChannel("general"); user = FakeUser()
+            with patch("discord_bot.bot.link_reply", new_callable=AsyncMock, return_value="linked") as reply:
+                await instance.on_message(SimpleNamespace(guild=None, author=user, content="!link ABCDE-FGHIJ", channel=channel))
+                reply.assert_awaited_once_with(user, "ABCDE-FGHIJ")
+                self.assertEqual(channel.sent[-1]["content"], "linked")
+            delete = AsyncMock()
+            await instance.on_message(SimpleNamespace(guild=FakeGuild(), author=user, content="!link ABCDE-FGHIJ", channel=channel, delete=delete))
+            delete.assert_awaited_once()
+            self.assertIn("DM me", channel.sent[-1]["content"])
+            self.assertNotIn("ABCDE-FGHIJ", channel.sent[-1]["content"])
+            interaction = SimpleNamespace(response=SimpleNamespace(send_modal=AsyncMock()))
+            await bot.tree.get_command("link").callback(interaction)
+            self.assertIsInstance(interaction.response.send_modal.await_args.args[0], LinkAccount)
 
         async def test_events_go_only_to_their_private_channels(self):
             from discord_bot.bot import Bot

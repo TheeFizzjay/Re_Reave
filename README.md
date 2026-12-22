@@ -4,11 +4,11 @@ This repository contains three matching pieces:
 
 | Piece | What it does | Where |
 | --- | --- | --- |
-| **Headless server** | Accepts TCP connections, rooms, shared-token handshakes and player camera positions; no GUI, Unity, or game files required | `server/reave_server.py` |
-| **Client mod** | MelonLoader IL2CPP mod that connects to that server, relays the local camera, shows peer markers and forwards sanitized game diagnostics from normal VR launches | `client/ReaveCommunity.Client.dll` (prebuilt), `client/` (source) |
-| **Discord bot** | Preserves your Revival setup bot and adds `!setupupdate` / `/setupupdate` plus developer-only joins, online status, game/relay logs and errors | `discord_bot/bot.py` |
+| **Headless server** | Accepts TCP connections, rooms, shared-token handshakes and player camera positions; stores community accounts and Discord links in SQLite | `server/reave_server.py` |
+| **Client mod** | MelonLoader IL2CPP mod with a VR login/account screen, relay connection, peer markers and sanitized game diagnostics from normal VR launches | `client/ReaveCommunity.Client.dll` (prebuilt), `client/` (source) |
+| **Discord bot** | Preserves your Revival setup bot and adds `/link`, `!setupupdate` / `/setupupdate`, plus developer-only joins, online status, game/relay logs and errors | `discord_bot/bot.py` |
 
-**Important:** this is a working community relay/peer overlay, **not a restoration of Alta's original game server**. It does not implement or bypass the original login, matchmaking, raid simulation, combat, AI, loot, inventory persistence, or account services. The supplied `Assembly-CSharp.dll` is an IL2CPP interop wrapper: it contains UI/helpers, not the original networking implementation. The client is compiled and tested against the included server; no Windows Reave executable or headset was available here, so Unity camera/marker integration and the headset-free launch have not been verified in-game.
+**Important:** this is a working community relay/peer overlay, **not a restoration of Alta's original game server**. The new username/password accounts are community accounts only; they do not authenticate with Alta or bypass its original login, matchmaking, raid simulation, combat, AI, loot, or inventory persistence. The supplied `Assembly-CSharp.dll` is an IL2CPP interop wrapper: it contains UI/helpers, not the original networking implementation. The client is compiled and tested against the included server; no Windows Reave executable or headset was available here, so the original game-entry error and VR rendering have not been verified in-game.
 
 ## 1. Start the headless server
 
@@ -38,7 +38,9 @@ export REAVE_TOKEN='replace-with-a-long-random-secret'
 python3 server/reave_server.py
 ```
 
-`--token` is also supported. The token is not sent in plaintext; the handshake uses HMAC-SHA256 with a fresh nonce. The connection itself is **not encrypted**: use trusted friends, a VPN/tunnel, or a private network for sensitive use. Names and positions are not private. No accounts or data are persisted.
+`--token` is also supported. The token is not sent in plaintext; the handshake uses HMAC-SHA256 with a fresh nonce. The connection itself is **not encrypted**: use a trusted VPN/tunnel or private network when using passwords over a network; do not expose plain TCP publicly. Names and positions are not private.
+
+Community accounts are enabled by default and stored in `server/data/accounts.sqlite3` (ignored by Git). Use `--accounts-db PATH` or `REAVE_ACCOUNTS_DB` to choose a persistent location; back up that file. Passwords are salted PBKDF2-SHA256 hashes, never plaintext. Sessions expire after 30 days; Discord IDs and names are saved with the account. Guest relay access remains available for existing clients by default; use `--require-accounts` or `REAVE_REQUIRE_ACCOUNTS=1` to require a community login before joining. This does not change Alta's original game gate.
 
 ### LAN and port forwarding
 
@@ -75,7 +77,14 @@ python3 server/reave_server.py
 
 Change `host` to the server PC's LAN/public address, choose a unique `name`, and use the same `room` and `token` as your friends. `REAVE_HOST`, `REAVE_PORT`, `REAVE_ROOM`, `REAVE_NAME`, `REAVE_TOKEN`, `REAVE_DESKTOP`, `REAVE_COMMUNITY_ONLY`, `REAVE_DIAGNOSTICS`, and `REAVE_CLIENT_CONFIG` environment variables can override the corresponding config values/path. The config is read at startup; restart after editing. `diagnostics` defaults to `true`: sanitized current-session MelonLoader/Unity logs are queued through the already configured relay for developer-only Discord logs. It does not contact Discord directly and does not require a separate token from players. Set it to `false` to disable game-log forwarding on that client; relay joins/online are independent.
 
-The client reconnects automatically. It shows a colored sphere at each peer's camera position when Unity APIs are available; it does not spawn original player avatars. The optional HUD uses Unity IMGUI and may be unavailable if that module is stripped. Connection status, joins/leaves, and errors are always written to the MelonLoader log. `scene_isolation` hides markers from different Unity scene names; set it to `false` if you want to see all peers in the room regardless of scene.
+The client reconnects automatically. It shows a colored sphere at each peer's camera position when Unity APIs are available; it does not spawn original player avatars. The optional status HUD uses Unity IMGUI and may be unavailable if that module is stripped. Connection status, joins/leaves, and errors are always written to the MelonLoader log. `scene_isolation` hides markers from different Unity scene names; set it to `false` if you want to see all peers in the room regardless of scene.
+
+### Community login and Discord linking
+
+- The account screen opens automatically in VR when the mod starts. Look at a key or button for about 1.3 seconds to select it, or use a controller trigger. The on-screen keyboard supports letters, numbers and common password symbols; Shift changes case. On desktop, click and type normally; **F8** toggles the screen. The compact Account button reopens it after dismissal.
+- Choose **Create account**, enter a username (3–24 letters, digits, dots, underscores or dashes), a password of at least 8 characters, and confirm it. Choose **Log in** on later launches. **Remember me** is on by default: only a session token and username are saved in `UserData/ReaveCommunity/session.json` (or `REAVE_SESSION_FILE`); the password is never saved locally. Do not share that file. The account itself remains on the relay database.
+- After signing in, choose **Generate code**, then use `/link` in Discord and enter the code in the private modal, or DM the bot `!link CODE`. Codes expire in 10 minutes and are single-use. The game polls for the link and shows the linked Discord name. The bot connects to the relay on `127.0.0.1:7777` by default; for a separate machine set `REAVE_RELAY_HOST`/`REAVE_RELAY_PORT` and the same private `REAVE_LINK_TOKEN` on bot and relay, over a trusted VPN/tunnel. Players never need a Discord or event token.
+- Guest relay access is optional by default. Community login is separate from Alta's original login and does not itself fix the generic original game error.
 
 ## 3. Optional developer desktop test environment (Windows)
 
@@ -110,7 +119,7 @@ If the launcher cannot download, download [`puppetxr-0.2.0-windows-x64.zip`](htt
 
 The latest supplied relay output accepted the client as `#1` in `lobby`; the desktop log showed puppetxr initialize Oculus/OpenXR (Quest 2, session state 5). The screenshot's `AN ERROR HAS OCCURED AND BEEN SENT TO THE DEVELOPER` screen is separate and is not a response from this relay. Its trace ID `-826143806_639385065486252530_0` is not proof that a report reached Alta or Discord. The supplied managed DLL does not expose the original login/matchmaking implementation. The log also showed `Set Unity audio input/output - FAILED` and `www.facebook.com` curl failures; neither is proven to be the cause of the generic game screen. The mod now captures matching current-session log lines and trace IDs, but it cannot fix or bypass an unknown original game service. If the screen persists, the complete MelonLoader and Unity `Player.log` from that run (with tokens redacted) are needed to identify a cause.
 
-The updated client is **v1.3.1**. Normal VR does **not** change Windows Firewall and does **not** require admin privileges. The mod disables Unity analytics/crash-capture APIs where available (`community_only: true`); this does not block arbitrary native packets, Meta/OVRPlugin traffic, or unknown Alta endpoints and does not redirect original login. The optional developer desktop launcher now leaves Windows Firewall unchanged by default; previously installed rules remain. Only explicit developer actions `--setup-firewall` or `--community-only` install/verify persistent outbound Internet rules for `Reave.exe` and Unity crash handlers beside it; they may request UAC and are never a VR requirement. `--remove-firewall` removes only our rules; `--allow-internet` explicitly removes them before desktop launch. Steam, Windows services, and other executables are not targeted. The simulator download is from GitHub, not Alta.
+The updated client is **v1.4.0**. Normal VR does **not** change Windows Firewall and does **not** require admin privileges. The mod disables Unity analytics/crash-capture APIs where available (`community_only: true`); this does not block arbitrary native packets, Meta/OVRPlugin traffic, or unknown Alta endpoints and does not redirect original login. The optional developer desktop launcher now leaves Windows Firewall unchanged by default; previously installed rules remain. Only explicit developer actions `--setup-firewall` or `--community-only` install/verify persistent outbound Internet rules for `Reave.exe` and Unity crash handlers beside it; they may request UAC and are never a VR requirement. `--remove-firewall` removes only our rules; `--allow-internet` explicitly removes them before desktop launch. Steam, Windows services, and other executables are not targeted. The simulator download is from GitHub, not Alta.
 
 To route logs to your Discord bot:
 
@@ -147,7 +156,7 @@ The optional compiled-client integration test also runs if `REAVE_TEST_CLIENT=1`
 
 ## What is still needed to restore original gameplay
 
-The supplied DLL has no network, matchmaking, authentication, or raid-server classes. To implement a native endpoint redirect or a faithful replacement server, please provide the actual game build artifacts, especially:
+The supplied DLL has no original network, matchmaking, authentication, or raid-server classes. To diagnose and fix the generic original game-entry screen, provide the complete current-session `MelonLoader/Latest.log` and Unity `Player.log` (game root or `%USERPROFILE%\AppData\LocalLow\Alta\Reave\Player.log`), plus the current trace ID. To implement a native endpoint redirect or a faithful replacement server, please provide the actual game build artifacts, especially:
 
 - `GameAssembly.dll` (native IL2CPP game code),
 - `Reave_Data/il2cpp_data/Metadata/global-metadata.dat`,

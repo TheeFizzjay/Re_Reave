@@ -15,7 +15,7 @@ namespace ReaveCommunity.Client
         private static readonly Regex WindowsUser = new Regex(@"(?i)([A-Z]:\\Users\\)[^\\/:]+", RegexOptions.CultureInvariant);
         private static readonly Regex UnixUser = new Regex(@"(?i)(/home/)[^/\s:]+", RegexOptions.CultureInvariant);
         private static readonly Regex Bearer = new Regex(@"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", RegexOptions.CultureInvariant);
-        private static readonly Regex Secret = new Regex(@"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key))\b([""']?\s*[:=]\s*[""']?)([^\s,;""']+)", RegexOptions.CultureInvariant);
+        private static readonly Regex Secret = new Regex(@"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|proof|authorization|cookie|api[_-]?key|session|link[_-]?code))\b([""']?\s*[:=]\s*[""']?)([^\s,;""']+)", RegexOptions.CultureInvariant);
         private static readonly Regex Url = new Regex(@"(?i)\bhttps?://[^\s<>""']+", RegexOptions.CultureInvariant);
         private static readonly Regex IPv4 = new Regex(@"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", RegexOptions.CultureInvariant);
         private static readonly Regex IPv6 = new Regex(@"(?<![\w:])(?:(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}|[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?![\w:])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
