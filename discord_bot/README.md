@@ -1,6 +1,6 @@
 # Reave Revival Discord bot
 
-This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `/link`, `!setupupdate` and `/setupupdate`, private developer logs, and a loopback-by-default event receiver for the community relay and optional developer launcher. Normal VR clients forward through the relay, not directly to Discord.
+This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `/link`, `!setupupdate` and `/setupupdate`, private developer logs, a loopback-by-default event receiver, persistent XP/levels and role rewards, moderation and optional automod, reports, announcements, and community utilities. Normal VR clients forward through the relay, not directly to Discord.
 
 ## Install
 
@@ -10,7 +10,7 @@ Requires Python 3.10+.
 python -m pip install -r discord_bot/requirements.txt
 ```
 
-On Windows, you can double-click `discord_bot/start-bot.bat`; it checks the selected Python interpreter and installs missing bot dependencies automatically. If you run `bot.py` directly and see `No module named 'discord'`, run `py -3 -m pip install "discord.py>=2.4,<3"` (or `python -m pip install "discord.py>=2.4,<3"` if `py` is unavailable), then restart the bot. Use the same interpreter for installation and launch.
+On Windows, double-click `discord_bot/start-bot.bat`. It selects Python 3.10+, checks GitHub for bot updates, installs missing/changed dependencies, and starts the bot. It prompts privately for `DISCORD_TOKEN` on first launch and saves it to `discord_bot/.env`; that file is ignored by Git. If you already have the bot in a separate folder, put the updated `.bat` and `launcher.py` beside `bot.py`; the `.bat` can bootstrap `launcher.py` from GitHub if it is missing and online. If you run `bot.py` directly and see `No module named 'discord'`, run `py -3 -m pip install "discord.py>=2.4,<3"` (or `python -m pip install "discord.py>=2.4,<3"` if `py` is unavailable), then restart the bot. Use the same interpreter for installation and launch.
 
 Create a Discord application/bot in the Discord Developer Portal, enable the bot, and invite it to your server using the link printed by the script. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** so `!setupupdate` can read ordinary guild messages; save and restart the bot. Keep the bot token private; do not put it in source or chat.
 
@@ -36,6 +36,39 @@ python3 discord_bot/bot.py
 
 `REAVE_DISCORD_GUILD_ID` is optional when the bot is in exactly one server. Set it when the bot is in multiple servers so events cannot go to the wrong guild. The bot prints an invite link and syncs slash commands globally in the background; Discord can take time to show new global commands. Once the bot is online, type `!setupupdate` in a server channel without waiting for slash registration. Restart the bot after updating it.
 
+## Termux on Android
+
+In Termux (no root required):
+
+```sh
+pkg update && pkg install -y git python
+git clone --depth 1 --branch arena/2c7706d6-re-reave https://github.com/TheeFizzjay/Re_Reave.git
+cd Re_Reave
+sh discord_bot/start-termux.sh
+```
+
+The script creates an isolated `.venv`, checks GitHub, installs/updates dependencies, and prompts for the token if it is not already set. It also requests a Termux wake lock when `termux-wake-lock` is available; set `REAVE_BOT_WAKE_LOCK=0` to disable that. If the wake-lock command is missing, it is optional: install `termux-api` and the Termux:API Android companion app if you want it. Android can still stop Termux in the background; keep it open and exempt it from battery optimization if you want it to stay online. A phone is not a 24/7 guarantee; use a VPS if you need that.
+
+To save or replace the token without starting the bot:
+
+```sh
+sh discord_bot/start-termux.sh --setup-token
+```
+
+On Windows: `start-bot.bat --setup-token`. On Linux/macOS, `sh discord_bot/start-bot.sh` works too. The token is never printed or uploaded. Do not share `.env` or `data/`.
+
+## Automatic GitHub updates
+
+Every normal launch checks `TheeFizzjay/Re_Reave` on branch `arena/2c7706d6-re-reave` (the branch containing this bot). It downloads only managed bot source, requirements, documentation and launcher scripts from GitHub's API; it verifies each Git blob hash before writing. It does not download the game, client DLL, or relay files. Local `.env`, SQLite data, and unrelated files are never overwritten; changed managed files are backed up under `discord_bot/.update-backups/`. Git is not required once the bot folder is installed. If Windows locks the currently running `.bat` during a future wrapper update, the other bot files still update and the new wrapper is saved under `.update-backups/`; run `py -3 launcher.py --update-only` from the bot folder outside the `.bat` to apply it.
+
+- `--check-update`: report changes without downloading or starting.
+- `--update-only`: download updates and exit.
+- `--no-update`: skip GitHub and start the local copy; `REAVE_BOT_NO_UPDATE=1` does the same.
+- `--strict-update`: fail instead of starting locally if GitHub is unavailable. By default, a network failure warns and starts the existing bot.
+- `--branch main` or `REAVE_BOT_BRANCH=main`: select another published branch; `--repo OWNER/REPO` or `REAVE_BOT_REPO` selects another repository. The default is the active branch above, not `main`, until these changes are merged there.
+
+Examples: `start-bot.bat --check-update` (Windows) or `sh discord_bot/start-termux.sh --update-only` (Termux). The updater does not require a GitHub token for this public repository.
+
 ## Setup commands
 
 - `/make` creates the original server layout and now also creates the developer log category. It is safe to rerun; it does not duplicate existing channels.
@@ -44,6 +77,32 @@ python3 discord_bot/bot.py
 - `/link` opens a private modal for the one-time code shown in the in-game account screen. Alternatively, DM the bot `!link CODE`. Do not post codes in public channels; public prefix commands are deleted when possible and are not processed. Codes expire in 10 minutes and can be used once.
 
 `/make`, `!setupupdate`, and `/setupupdate` require Discord Administrator permission. The bot needs permission to manage roles/channels and send embeds; it also needs View Channel and Send Messages where you type `!setupupdate`. Place its role above the Revival roles if Discord rejects role assignment. Discord server owners and users with Administrator can bypass channel permissions; other roles, including Warden unless they also have Restoration Team, cannot see the log category.
+
+## Levels and community commands
+
+- `/rank [member]` privately shows level, total XP, progress and server rank. `/leaderboard` posts the top 10 in the channel. Prefix aliases: `!rank [@member]` and `!leaderboard`.
+- Members earn 15–25 XP per message with a 60-second cooldown by default. Bots, DMs, empty messages and `!` commands are excluded. Level 1 starts at 0 XP; level 2 is 100 XP, level 3 is 300 XP; the formula is `50 × (level − 1) × level`.
+- `/levelconfig` lets admins change XP, cooldown, announcements and an optional announcement channel. Announcements default to the channel where the member leveled up. `/levelrole action:add level:5 role:@Role` sets a reward; `action:list` lists rewards and `action:remove level:5` removes one. Rewards must be below the bot and cannot grant moderation/admin permissions. `/resetxp` requires `confirm:true`.
+- `/help` lists commands; `!help` works before slash sync. `/ping`, `/serverinfo`, `/userinfo [member]`, `/avatar [member]`, `/report`, and `/announce` are also available. `/report` goes privately to `🚨・reports` (or the configured `/modlog` channel); `/announce` posts without pinging everyone.
+
+XP, settings, role rewards and moderation cases are stored per Discord server in `discord_bot/data/community.sqlite3`. Set `REAVE_BOT_DB` to change the path. Stop the bot before copying/backing up the database. No Server Members Intent is required for these features; Message Content Intent is still required for prefix commands and XP.
+
+## Moderation and automod
+
+| Command | Permission / behavior |
+| --- | --- |
+| `/warn`, `/warnings`, `!warn @member reason`, `!warnings @member` | Moderate Members; warnings are persistent and warn DMs are best-effort |
+| `/clearwarnings` | Manage Server; clears active warnings but preserves audit history |
+| `/modhistory [member] [limit]` | Moderate Members; recent cases, up to 25 |
+| `/timeout`, `/untimeout` | Moderate Members; 1–40,320 minutes (28 days maximum) |
+| `/kick` | Kick Members |
+| `/ban`, `/unban` | Ban Members; optional 0–7 days of message deletion for bans; unban takes a Discord user ID |
+| `/purge` | Manage Messages; 1–100 recent messages, optionally from one member; Discord only bulk-deletes messages under 14 days |
+| `/slowmode` | Manage Channels; 0–21,600 seconds, 0 disables |
+| `/modlog` | Manage Server; choose a staff-only channel; otherwise the existing `📋・mod-log` is used if present |
+| `/automod` | Manage Server; disabled by default; optional spam, excessive mentions, invite blocking and 0–60 minute timeout |
+
+Slash moderation replies are private and cases are logged to the staff mod-log when available. Prefix `!warn`/`!warnings` attempts to delete the command and DM the moderator; use slash commands if DMs are disabled. The bot checks Discord permissions and role hierarchy; its role must be above targets, and it cannot moderate the server owner. Place the bot role above members it should moderate. `/automod` defaults to 5 messages in 8 seconds, 5 mentions, invite blocking off, and delete-only (no timeout); staff with moderation/message-management permissions are exempt. Repeated violations are deleted, while audit entries/timeouts are throttled to avoid floods.
 
 ## Private log category
 

@@ -11,4 +11,7 @@ UserData/
 *.log
 .env
 server/data/
+discord_bot/data/
+discord_bot/.update-backups/
+.venv/
 # Keep the original DLL and the small prebuilt client deliverable tracked.

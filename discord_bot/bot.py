@@ -22,9 +22,25 @@ except ImportError as error:
 try:
     from .events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
     from .account_link import LinkError, link as link_account
+    from .community import CommunityStore, SpamGuard
+    from .features import handle_message, register_features
 except ImportError:
     from events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
     from account_link import LinkError, link as link_account
+    from community import CommunityStore, SpamGuard
+    from features import handle_message, register_features
+
+try:
+    from .launcher import get_token, load_environment
+except ImportError:
+    try:
+        from launcher import get_token, load_environment
+    except ImportError:
+        def load_environment(directory):
+            return None
+
+        def get_token(directory, **kwargs):
+            return os.environ.get("DISCORD_TOKEN", "").strip()
 
 EMBER = discord.Colour(0xB3261E)
 LEAD, TEAM, MOD = "👑 Revival Lead", "⚒️ Restoration Team", "🛡️ Warden"
@@ -342,6 +358,14 @@ class Bot(discord.Client):
         self.online_messages = {}
         self.warned_channels = set()
         self.pending_events = {}
+        self._community = None
+        self.spam_guard = SpamGuard()
+        register_features(self)
+
+    def community_store(self):
+        if self._community is None:
+            self._community = CommunityStore()
+        return self._community
 
     async def setup_hook(self):
         for view in (Oath, RoleMenu, Apply, Ticket, CloseTicket):
@@ -375,7 +399,7 @@ class Bot(discord.Client):
             self.event_worker = asyncio.create_task(self.consume_events())
         link = discord.utils.oauth_url(self.user.id, permissions=discord.Permissions(administrator=True),
                                        scopes=("bot", "applications.commands"))
-        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, or !setupupdate (or /setupupdate) for existing channels.")
+        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, !setupupdate (or /setupupdate) for existing channels, or /help for community and moderation commands.")
         if self.event_http:
             mode = "bearer token" if self.event_http.token else "loopback only; no token required"
             print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events ({mode})")
@@ -410,13 +434,19 @@ class Bot(discord.Client):
             except discord.HTTPException:
                 pass
             return
-        if message.guild is None or content.casefold() != "!setupupdate":
+        if message.guild is None:
             return
-        result = await self.update_setup(message.guild, message.author)
+        if content.casefold() == "!setupupdate":
+            result = await self.update_setup(message.guild, message.author)
+            try:
+                await message.channel.send(content=result, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException as error:
+                logging.warning("Could not reply to !setupupdate in guild %s: %s", message.guild.id, sanitize(str(error)))
+            return
         try:
-            await message.channel.send(content=result, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as error:
-            logging.warning("Could not reply to !setupupdate in guild %s: %s", message.guild.id, sanitize(str(error)))
+            await handle_message(self, message)
+        except Exception as error:
+            logging.warning("Could not process a community message: %s", sanitize(str(error)))
 
     async def close(self):
         for task in (self.event_worker, self.command_sync_task):
@@ -428,6 +458,9 @@ class Bot(discord.Client):
                     pass
         if self.event_http:
             await self.event_http.close()
+        if self._community is not None:
+            self._community.close()
+            self._community = None
         await super().close()
 
     def setup_update_unavailable(self, user):
@@ -687,9 +720,11 @@ async def poll(interaction: discord.Interaction, question: app_commands.Range[st
 
 
 def main():
-    token = os.environ.get("DISCORD_TOKEN", "")
+    directory = os.path.dirname(os.path.abspath(__file__))
+    load_environment(directory)
+    token = get_token(directory)
     if not token:
-        raise SystemExit("Set DISCORD_TOKEN in your environment; never put it in source or chat.")
+        raise SystemExit("Set DISCORD_TOKEN in your environment, or run start-bot.bat / start-termux.sh with --setup-token; never put it in source or chat.")
     try:
         bot.run(token)
     except discord.PrivilegedIntentsRequired:
