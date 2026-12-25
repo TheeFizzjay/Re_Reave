@@ -49,6 +49,14 @@ sh discord_bot/start-termux.sh
 
 The script creates a venv under Termux home (`$HOME/.local/share/reave-bot/venv`), checks GitHub, installs/updates dependencies, and prompts for the token if it is not already set. The venv stays off Android shared storage because `/storage/emulated/0` cannot create the symlink Python needs; it can reuse already-installed Termux packages. Set `REAVE_BOT_VENV_PATH` to override the location, or `REAVE_BOT_VENV=0` to use system Python. It also requests a Termux wake lock when `termux-wake-lock` is available; set `REAVE_BOT_WAKE_LOCK=0` to disable that. If the wake-lock command is missing, it is optional: install `termux-api` and the Termux:API Android companion app if you want it. Android can still stop Termux in the background; keep it open and exempt it from battery optimization if you want it to stay online. A phone is not a 24/7 guarantee; use a VPS if you need that.
 
+To update and restart from another Termux session (or after pressing Ctrl+C in the current one):
+
+```sh
+cd /storage/emulated/0/Download/reavebot/Re_Reave && sh discord_bot/start-termux.sh --update-only && sh discord_bot/start-termux.sh --restart
+```
+
+If your checkout is elsewhere, change the `cd` path. The first command updates older launchers that do not yet know `--restart`; after that, `sh discord_bot/start-termux.sh --restart` alone is enough. `--restart` checks GitHub, then stops only bot processes from that checkout and starts the updated bot. It preserves `.env` and SQLite data; it does not stop other repositories or the relay. Normal `sh discord_bot/start-termux.sh` also checks for updates but does not stop an already-running instance.
+
 To save or replace the token without starting the bot:
 
 ```sh
@@ -65,6 +73,7 @@ Every normal launch checks `TheeFizzjay/Re_Reave` on branch `arena/2c7706d6-re-r
 
 - `--check-update`: report changes without downloading or starting.
 - `--update-only`: download updates and exit.
+- `--restart`: on Linux/Termux, stop an existing bot from this checkout after checking for updates, then start it again. Run from another Termux session or after Ctrl+C.
 - `--no-update`: skip GitHub and start the local copy; `REAVE_BOT_NO_UPDATE=1` does the same.
 - `--strict-update`: fail instead of starting locally if GitHub is unavailable. By default, a network failure warns and starts the existing bot.
 - `--branch main` or `REAVE_BOT_BRANCH=main`: select another published branch; `--repo OWNER/REPO` or `REAVE_BOT_REPO` selects another repository. The default is the active branch above, not `main`, until these changes are merged there.
@@ -83,7 +92,7 @@ Examples: `start-bot.bat --check-update` (Windows) or `sh discord_bot/start-term
 ## Levels and community commands
 
 - `/rank [member]` privately shows level, total XP, progress and server rank. `/leaderboard` posts the top 10 in the channel. Prefix aliases: `!rank [@member]` and `!leaderboard`.
-- Members earn 15–25 XP per message with a 60-second cooldown by default. Bots, DMs, empty messages and `!` commands are excluded. Level 1 starts at 0 XP; level 2 is 100 XP, level 3 is 300 XP; the formula is `50 × (level − 1) × level`.
+- Members earn 15–25 XP per message with a 60-second cooldown by default. Bots, DMs, empty messages, `!` commands, and literal `/delete` reply commands are excluded. Level 1 starts at 0 XP; level 2 is 100 XP, level 3 is 300 XP; the formula is `50 × (level − 1) × level`.
 - `/levelconfig` lets admins change XP, cooldown, announcements and an optional announcement channel. Announcements default to the channel where the member leveled up. `/resetxp` requires `confirm:true`.
 - Automatic level roles were removed. The bot clears old level-role mappings on startup, but does not delete Discord roles or remove roles already assigned to members; manage those manually in Discord. The original `/make` roles and role picker are unchanged.
 - `/help` lists commands; `!help` works before slash sync. `/ping`, `/serverinfo`, `/userinfo [member]`, `/avatar [member]`, `/report`, and `/announce` are also available. `/report` goes privately to `🚨・reports` (or the configured `/modlog` channel); `/announce` posts without pinging everyone.
@@ -94,6 +103,8 @@ XP, settings, automod cases and moderation history are stored per Discord server
 
 | Command | Permission / behavior |
 | --- | --- |
+| `/mod user:@member` | Administrator only; creates/reuses the red Moderator role, grants Kick Members, Ban Members, Moderate Members and Manage Messages, and DMs commands and basic moderator guidance |
+| `/delete [message:<link or ID>] [reason:...]` | Manage Messages; delete one message by ID/link, or reply to a message with literal `/delete`; **Apps → Delete message** is also available on a message |
 | `/warn`, `/warnings`, `!warn @member reason`, `!warnings @member` | Moderate Members; warnings are persistent and warn DMs are best-effort |
 | `/clearwarnings` | Manage Server; clears active warnings but preserves audit history |
 | `/modhistory [member] [limit]` | Moderate Members; recent cases, up to 25 |
@@ -107,6 +118,8 @@ XP, settings, automod cases and moderation history are stored per Discord server
 | `/automodcase case_id:<id> action:<release\|keep\|ban>` | Administrator only; fallback for alert buttons; `confirm:true` is required for ban |
 
 Slash moderation replies are private and cases are logged to the staff mod-log when available. Prefix `!warn`/`!warnings` attempts to delete the command and DM the moderator; use slash commands if DMs are disabled. The bot checks Discord permissions and role hierarchy; its role must be above targets. Discord does not allow bots to timeout or ban the server owner, so owner violations are still deleted, logged and reported, but cannot be timed out by the bot.
+
+For `/delete`, Discord's slash picker does not provide the replied-message target to bots. Reply to a message and send literal `/delete` (or `/delete reason`) if Discord lets it send as text; if the picker intercepts it, use the message's **Apps → Delete message** menu, or `/delete message:<message link or ID>`. The bot deletes only the selected message and logs the action. `/mod` reuses an existing `Moderator`/`Mod` role when safe, makes it red, and adds only the required permissions; it refuses managed roles or roles with broader administrator permissions. If DMs are closed, the admin receives the guidance privately to forward.
 
 Conduct automod applies to **everyone, including administrators and moderators**. Profanity and targeted bullying such as `you suck` get a **5-minute timeout** and a reminder to be nice. Threats, hate speech, serious harassment, or repeated abuse get a **9,999,999-minute policy**: Discord caps an individual timeout at 28 days, so the bot renews it in 28-day chunks until an administrator releases or bans the member, or the requested duration ends. The bot also checks edited messages. Send `736237362827` in a server channel to test the 5-minute flow; it is a real trigger, so use it only when ready (the test works for admins too).
 

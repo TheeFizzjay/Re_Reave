@@ -1,7 +1,9 @@
 """Discord leveling, moderation, and community commands for the Reave bot."""
 
+import asyncio
 import logging
 import re
+import weakref
 from datetime import timedelta
 from typing import Literal, Optional
 
@@ -17,6 +19,10 @@ except ImportError:
 
 
 EMBER = discord.Colour(0xB3261E)
+MODERATOR_ROLE_NAME = "Moderator"
+MODERATOR_FLAGS = ("kick_members", "ban_members", "moderate_members", "manage_messages")
+MODERATOR_UNSAFE_FLAGS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_webhooks", "mention_everyone")
+MESSAGE_LINK = re.compile(r"^https?://(?:www\.|canary\.|ptb\.)?discord(?:app)?\.com/channels/([0-9]{1,20})/([0-9]{1,20})/([0-9]{1,20})/?(?:[?#].*)?$", re.I)
 
 
 def clean(value, maximum=500):
@@ -31,7 +37,13 @@ def display(user):
 
 def permission(user, name):
     permissions = getattr(user, "guild_permissions", None)
-    return bool(permissions is not None and (getattr(permissions, "administrator", False) or getattr(permissions, name, False)))
+    if permissions is not None and (getattr(permissions, "administrator", False) or getattr(permissions, name, False)):
+        return True
+    for role in getattr(user, "roles", []) or []:
+        permissions = getattr(role, "permissions", None)
+        if permissions is not None and (getattr(permissions, "administrator", False) or getattr(permissions, name, False)):
+            return True
+    return False
 
 
 def target_error(guild, moderator, target, *, bot_hierarchy=True):
@@ -57,6 +69,137 @@ def target_error(guild, moderator, target, *, bot_hierarchy=True):
     return None
 
 
+def moderator_permissions():
+    return discord.Permissions(**{flag: True for flag in MODERATOR_FLAGS})
+
+
+def moderator_role(guild):
+    roles = getattr(guild, "roles", []) or []
+    for name in (MODERATOR_ROLE_NAME, "mod"):
+        for role in roles:
+            if str(getattr(role, "name", "")).casefold() == name.casefold():
+                return role
+    return None
+
+
+def moderator_role_lock(bot, guild_id):
+    locks = getattr(bot, "_moderator_role_locks", None)
+    if locks is None:
+        locks = bot._moderator_role_locks = weakref.WeakValueDictionary()
+    key = str(guild_id)
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
+
+
+def moderator_role_problem(guild, actor, role):
+    if getattr(role, "managed", False) or (getattr(role, "id", None) is not None and str(role.id) == str(getattr(guild, "id", ""))):
+        return "That role is managed or is @everyone; use a dedicated Moderator role."
+    permissions = getattr(role, "permissions", None)
+    if permissions is not None and any(getattr(permissions, flag, False) for flag in MODERATOR_UNSAFE_FLAGS):
+        return "The existing Moderator role has broader administrator permissions. Rename it or use a dedicated role without those permissions."
+    bot_member = getattr(guild, "me", None)
+    bot_role = getattr(bot_member, "top_role", None)
+    if bot_role is not None and getattr(role, "position", 0) >= getattr(bot_role, "position", 0):
+        return "The bot's highest role must be above the Moderator role."
+    actor_role = getattr(actor, "top_role", None)
+    if (str(getattr(actor, "id", "")) != str(getattr(guild, "owner_id", "")) and actor_role is not None
+            and getattr(role, "position", 0) >= getattr(actor_role, "position", 0)):
+        return "The Moderator role must be below your highest role."
+    return None
+
+
+async def ensure_moderator_role(guild, actor):
+    bot_member = getattr(guild, "me", None)
+    if bot_member is not None and getattr(bot_member, "guild_permissions", None) is not None and not permission(bot_member, "manage_roles"):
+        return None, "The bot needs Manage Roles to create or assign the Moderator role."
+    role = moderator_role(guild)
+    if role is None:
+        if not hasattr(guild, "create_role"):
+            return None, "Discord could not create the Moderator role."
+        try:
+            role = await guild.create_role(name=MODERATOR_ROLE_NAME, colour=discord.Colour.red(), permissions=moderator_permissions(),
+                                           hoist=False, mentionable=False, reason=f"Moderator role created by {display(actor)}")
+        except discord.HTTPException as error:
+            return None, f"Discord could not create the Moderator role: {sanitize(str(error), 180)}"
+        if role is None:
+            return None, "Discord could not create the Moderator role."
+    error = moderator_role_problem(guild, actor, role)
+    if error:
+        return None, error
+    existing = getattr(role, "permissions", None)
+    missing = [flag for flag in MODERATOR_FLAGS if not getattr(existing, flag, False)]
+    colour = getattr(role, "colour", getattr(role, "color", None))
+    colour_value = getattr(colour, "value", colour)
+    if missing or colour_value != discord.Colour.red().value:
+        if not hasattr(role, "edit"):
+            return None, "The existing Moderator role could not be updated to red with the required permissions."
+        value = getattr(existing, "value", None)
+        permissions = discord.Permissions(value) if isinstance(value, int) else moderator_permissions()
+        if isinstance(value, int):
+            permissions.update(**{flag: True for flag in MODERATOR_FLAGS})
+        try:
+            await role.edit(colour=discord.Colour.red(), permissions=permissions, reason=f"Moderator role updated by {display(actor)}")
+        except discord.HTTPException as error:
+            return None, f"Discord could not update the Moderator role: {sanitize(str(error), 180)}"
+    return role, None
+
+
+def member_has_role(member, role):
+    identifier = getattr(role, "id", None)
+    return any(role == current or (identifier is not None and str(identifier) == str(getattr(current, "id", "")))
+               for current in getattr(member, "roles", []) or [])
+
+
+def moderator_instructions(guild):
+    name = clean(getattr(guild, "name", "this server"), 100)
+    return (f"You were given the red Moderator role in **{name}**.\n\n"
+            "**Commands**\n"
+            "• `/kick member:@user reason:...` — remove a member from the server.\n"
+            "• `/timeout member:@user minutes:10 reason:...` — temporarily mute a member.\n"
+            "• `/ban member:@user reason:...` — ban a member; use for serious or repeated issues.\n"
+            "• `/delete` — reply to a message with `/delete`; if Discord opens the slash picker, use Apps → Delete message or `/delete message:<message link or ID>`.\n"
+            "• `/warn`, `/warnings`, `/untimeout`, `/modhistory`, `/unban`, and `/purge` are also available.\n\n"
+            "**Moderator basics**\n"
+            "Follow and enforce the server rules fairly. Be respectful; de-escalate conflicts, warn when appropriate, and delete spam or harassment. "
+            "Use timeouts for repeat issues and escalate threats or uncertainty to an administrator. Record clear reasons, protect members' privacy, "
+            "and never use your powers in personal disputes. Moderators are subject to automod too.")
+
+
+async def grant_moderator(bot, guild, actor, user):
+    if not is_admin(guild, actor):
+        return "Administrator permission required."
+    if user is None or getattr(user, "bot", False):
+        return "Choose a human member."
+    async with moderator_role_lock(bot, guild.id):
+        role, error = await ensure_moderator_role(guild, actor)
+        if error:
+            return error
+        already = member_has_role(user, role)
+        if not already:
+            if not hasattr(user, "add_roles"):
+                return "Discord could not assign the Moderator role to this member."
+            try:
+                await user.add_roles(role, reason=f"Moderator role granted by {display(actor)}")
+            except discord.HTTPException as error:
+                return f"Discord could not assign the Moderator role: {sanitize(str(error), 180)}"
+    instructions = moderator_instructions(guild)
+    delivered = False
+    if hasattr(user, "send"):
+        try:
+            await user.send(instructions, allowed_mentions=discord.AllowedMentions.none())
+            delivered = True
+        except discord.HTTPException:
+            pass
+    case = await record(bot, guild, user, actor, "mod", f"{'Confirmed' if already else 'Granted'} the red Moderator role; instructions {'sent by DM' if delivered else 'not delivered'}.")
+    status = f"{clean(display(user), 80)} already has the red Moderator role." if already else f"Gave {clean(display(user), 80)} the red Moderator role."
+    if delivered:
+        return f"{status} Commands and moderator guidance were sent by DM. Case #{case}."
+    return f"{status} Their DMs are closed or unavailable; send these instructions yourself:\n{instructions}\nCase #{case}."
+
+
 def find_text(guild, name):
     for channel in getattr(guild, "text_channels", []):
         if channel_slug(getattr(channel, "name", "")) == channel_slug(name):
@@ -70,6 +213,138 @@ def channel_for(guild, configured):
         if channel is not None:
             return channel
     return None
+
+
+async def fetch_message(channel, identifier):
+    if hasattr(channel, "fetch_message"):
+        return await channel.fetch_message(int(identifier))
+    if hasattr(channel, "get_partial_message"):
+        return channel.get_partial_message(int(identifier))
+    return None
+
+
+async def replied_message(guild, message):
+    reference = getattr(message, "reference", None) or getattr(message, "message_reference", None)
+    if reference is None:
+        return None, "Reply to a message with `/delete`, or use `/delete message:<message link or ID>`."
+    if hasattr(reference, "delete") and getattr(reference, "id", None) is not None:
+        return reference, None
+    field = (lambda key: reference.get(key)) if isinstance(reference, dict) else (lambda key: getattr(reference, key, None))
+    guild_id = field("guild_id")
+    channel_id = field("channel_id")
+    if guild_id is not None and str(guild_id) != str(guild.id):
+        return None, "Only messages from this server can be deleted."
+    if channel_id is not None and str(channel_id) != str(getattr(message.channel, "id", "")):
+        return None, "Reply to a message in this channel."
+    resolved = field("resolved")
+    if hasattr(resolved, "delete") and getattr(resolved, "id", None) is not None:
+        return resolved, None
+    identifier = field("message_id") or field("id")
+    if identifier is None:
+        return None, "Discord could not find the replied message."
+    try:
+        target = await fetch_message(message.channel, identifier)
+    except discord.NotFound:
+        return None, "That message was already deleted or is unavailable."
+    except discord.HTTPException as error:
+        return None, f"Discord could not find that message: {sanitize(str(error), 180)}"
+    return (target, None) if target is not None else (None, "Discord could not find the replied message.")
+
+
+async def message_target(bot, guild, channel, value):
+    if value is None:
+        return None, "Reply to a message with `/delete`, use Apps → Delete message, or provide a message link or ID."
+    if hasattr(value, "delete") and getattr(value, "id", None) is not None:
+        return value, None
+    text = str(value).strip().strip("<>")
+    match = MESSAGE_LINK.fullmatch(text)
+    if match:
+        guild_id, channel_id, identifier = match.groups()
+        if str(guild_id) != str(guild.id):
+            return None, "Only messages from this server can be deleted."
+        target_channel = channel_for(guild, channel_id)
+        if target_channel is None and hasattr(bot, "get_channel"):
+            found = bot.get_channel(int(channel_id))
+            if getattr(found, "guild", None) is not None and str(found.guild.id) == str(guild.id):
+                target_channel = found
+        if target_channel is None and hasattr(guild, "fetch_channel"):
+            try:
+                target_channel = await guild.fetch_channel(int(channel_id))
+            except discord.NotFound:
+                target_channel = None
+            except discord.HTTPException as error:
+                return None, f"Discord could not find that channel: {sanitize(str(error), 180)}"
+    elif re.fullmatch(r"[0-9]{1,20}", text) and int(text) > 0:
+        identifier, target_channel = text, channel
+    else:
+        return None, "Enter a Discord message ID or a message link from this server."
+    if target_channel is None:
+        return None, "That channel is unavailable in this server."
+    try:
+        target = await fetch_message(target_channel, identifier)
+    except discord.NotFound:
+        return None, "That message was already deleted or is unavailable."
+    except discord.HTTPException as error:
+        return None, f"Discord could not find that message: {sanitize(str(error), 180)}"
+    return (target, None) if target is not None else (None, "Discord could not find that message.")
+
+
+async def delete_message(bot, guild, actor, target, *, channel=None, reason=""):
+    if not permission(actor, "manage_messages"):
+        return False, "Manage Messages permission required."
+    if target is None or not hasattr(target, "delete"):
+        return False, "That message is unavailable."
+    target_guild = getattr(target, "guild", None)
+    if target_guild is not None and str(getattr(target_guild, "id", "")) != str(guild.id):
+        return False, "Only messages from this server can be deleted."
+    target_channel = getattr(target, "channel", None) or channel
+    bot_member = getattr(guild, "me", None)
+    if target_channel is not None and bot_member is not None and hasattr(target_channel, "permissions_for"):
+        permissions = target_channel.permissions_for(bot_member)
+        if not getattr(permissions, "manage_messages", True):
+            return False, "The bot needs Manage Messages in that channel."
+    try:
+        await target.delete()
+    except discord.NotFound:
+        return False, "That message was already deleted or is unavailable."
+    except discord.HTTPException as error:
+        return False, f"Discord could not delete that message: {sanitize(str(error), 180)}"
+    identifier = getattr(target, "id", None)
+    author = getattr(target, "author", None)
+    audit_target = author if getattr(author, "id", None) is not None else target_channel
+    if audit_target is None or getattr(audit_target, "id", None) is None:
+        audit_target = actor
+    channel_id = getattr(target_channel, "id", None)
+    detail = f"Deleted message {identifier or 'unknown'}" + (f" in <#{channel_id}>" if channel_id is not None else "")
+    detail += f": {clean(reason, 400)}" if reason else "."
+    case = await record(bot, guild, audit_target, actor, "delete", detail)
+    return True, f"Deleted message `{identifier}`. Case #{case}."
+
+
+async def prefix_delete(bot, message, reason=""):
+    if not permission(message.author, "manage_messages"):
+        await message.channel.send("Manage Messages permission required.", allowed_mentions=discord.AllowedMentions.none())
+        return
+    target, error = await replied_message(message.guild, message)
+    if error:
+        await message.channel.send(error, allowed_mentions=discord.AllowedMentions.none())
+        return
+    success, text = await delete_message(bot, message.guild, message.author, target, channel=message.channel, reason=reason)
+    if not success:
+        await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        return
+    if getattr(target, "id", None) != getattr(message, "id", None) and hasattr(message, "delete"):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+    if hasattr(message.author, "send"):
+        try:
+            await message.author.send(text, allowed_mentions=discord.AllowedMentions.none())
+            return
+        except discord.HTTPException:
+            pass
+    await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def reply(interaction, content=None, *, embed=None, ephemeral=True):
@@ -172,8 +447,8 @@ def leaderboard_embed(store, guild):
 def help_embed():
     embed = discord.Embed(title="Reave Revival bot", description="Community tools, levels, moderation, and the original server setup.", colour=EMBER)
     embed.add_field(name="Community", value="`/rank` `/leaderboard` `/help` `/ping` `/serverinfo` `/userinfo` `/avatar` `/report`", inline=False)
-    embed.add_field(name="Staff", value="`/warn` `/warnings` `/clearwarnings` `/modhistory` `/timeout` `/untimeout` `/kick` `/ban` `/unban` `/purge` `/slowmode`", inline=False)
-    embed.add_field(name="Admins", value="`/levelconfig` `/resetxp` `/automod` `/automodcase` `/modlog` `/announce` `/make` `/setupupdate`", inline=False)
+    embed.add_field(name="Staff", value="`/warn` `/warnings` `/clearwarnings` `/modhistory` `/timeout` `/untimeout` `/kick` `/ban` `/unban` `/delete` `/purge` `/slowmode`", inline=False)
+    embed.add_field(name="Admins", value="`/mod` `/levelconfig` `/resetxp` `/automod` `/automodcase` `/modlog` `/announce` `/make` `/setupupdate`", inline=False)
     embed.add_field(name="Conduct", value="Profanity and bullying are filtered for everyone, including admins. Test: `736237362827`.", inline=False)
     embed.add_field(name="Original commands", value="`/link` `/online` `/suggest` `/bug` `/poll` • prefix: `!setupupdate`, `!rank`, `!leaderboard`, `!help`, `!warn @member reason`, `!warnings @member`", inline=False)
     return embed
@@ -241,6 +516,13 @@ async def handle_message(bot, message):
     if not getattr(message.author, "id", None) or not content:
         return
     if await handle_conduct_message(bot, message):
+        return
+    delete_command = re.fullmatch(r"/delete(?:\s+(.+))?", content, re.I)
+    if delete_command:
+        try:
+            await prefix_delete(bot, message, delete_command.group(1) or "")
+        except discord.HTTPException as error:
+            logging.warning("Could not process a delete reply command: %s", sanitize(str(error)))
         return
     if content.startswith("!"):
         try:
@@ -339,6 +621,50 @@ def register_features(bot):
         await defer(interaction)
         bot.community_store().reset_xp(interaction.guild.id, member.id)
         await reply(interaction, f"Reset XP for {clean(display(member), 80)}.")
+
+    @tree.command(name="mod", description="Give a member the red Moderator role and DM their commands (admins)")
+    @app_commands.describe(user="Member to give the Moderator role")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def mod(interaction: discord.Interaction, user: discord.Member):
+        if not is_admin(interaction.guild, interaction.user):
+            return await reply(interaction, "Administrator permission required.")
+        await defer(interaction)
+        await reply(interaction, await grant_moderator(bot, interaction.guild, interaction.user, user))
+
+    @tree.command(name="delete", description="Delete a message by reply, link, or ID (Manage Messages)")
+    @app_commands.describe(message="Message link or ID; omit only when Discord provides a reply target", reason="Optional reason for the moderation log")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_messages=True)
+    async def delete(interaction: discord.Interaction, message: Optional[str] = None, reason: Optional[str] = None):
+        if not permission(interaction.user, "manage_messages"):
+            return await reply(interaction, "Manage Messages permission required.")
+        await defer(interaction)
+        target = message or getattr(interaction, "message", None)
+        if target is None:
+            reference = getattr(interaction, "message_reference", None)
+            data = getattr(interaction, "data", None)
+            if reference is None and isinstance(data, dict):
+                reference = data.get("message_reference") or data.get("message")
+            if isinstance(reference, dict):
+                target = reference.get("message_id") or reference.get("id")
+            elif reference is not None:
+                target = getattr(reference, "message_id", None) or getattr(reference, "id", None)
+        target, error = await message_target(bot, interaction.guild, interaction.channel, target)
+        if error:
+            return await reply(interaction, error)
+        _, text = await delete_message(bot, interaction.guild, interaction.user, target, channel=interaction.channel, reason=reason or "")
+        await reply(interaction, text)
+
+    @tree.context_menu(name="Delete message")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_messages=True)
+    async def delete_context(interaction: discord.Interaction, message: discord.Message):
+        if not permission(interaction.user, "manage_messages"):
+            return await reply(interaction, "Manage Messages permission required.")
+        await defer(interaction)
+        _, text = await delete_message(bot, interaction.guild, interaction.user, message, channel=interaction.channel)
+        await reply(interaction, text)
 
     @tree.command(name="warn", description="Warn a member and save a moderation case")
     @app_commands.describe(member="Member to warn", reason="Reason saved in the moderation case")

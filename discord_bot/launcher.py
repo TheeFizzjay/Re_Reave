@@ -8,10 +8,12 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +40,84 @@ class UpdateError(Exception):
 
 def bot_directory():
     return Path(__file__).resolve().parent
+
+
+def bot_processes(directory, proc_root="/proc"):
+    target = (Path(directory) / "bot.py").resolve()
+    root = Path(proc_root)
+    if not root.is_dir():
+        return []
+    matches = []
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            arguments = [os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value]
+            if not arguments or not re.fullmatch(r"(?:python(?:\d+(?:\.\d+)*)?|pypy(?:\d+(?:\.\d+)*)?)", Path(arguments[0]).name):
+                continue
+            skip_next = False
+            for index, argument in enumerate(arguments[1:], 1):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if argument == "-c":
+                    break
+                if argument == "-m":
+                    module = arguments[index + 1] if index + 1 < len(arguments) else ""
+                    if module in {"bot", "discord_bot.bot"}:
+                        cwd = (entry / "cwd").resolve()
+                        candidate = cwd / ("bot.py" if module == "bot" else "discord_bot/bot.py")
+                        if candidate.resolve() == target:
+                            matches.append(int(entry.name))
+                    break
+                if argument.startswith("-"):
+                    if argument in {"-W", "-X", "--check-hash-based-pycs"}:
+                        skip_next = True
+                    continue
+                if Path(argument).name == "bot.py":
+                    candidate = Path(argument)
+                    if not candidate.is_absolute():
+                        candidate = (entry / "cwd").resolve() / candidate
+                    if candidate.resolve() == target:
+                        matches.append(int(entry.name))
+                break
+        except (OSError, ValueError):
+            continue
+    return sorted(matches)
+
+
+def process_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        state = (Path("/proc") / str(pid) / "stat").read_text().rpartition(")")[2].strip().split()[0]
+        return state not in {"Z", "X"}
+    except (OSError, IndexError):
+        return True
+
+
+def stop_existing_bot(directory, timeout=10):
+    if not Path("/proc").is_dir():
+        raise UpdateError("--restart can stop existing bot processes only on Linux/Termux; stop the old process manually on this platform.")
+    pids = [pid for pid in bot_processes(directory) if pid != os.getpid()]
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError as error:
+            raise UpdateError(f"Could not stop Reave bot process {pid}: {error}") from None
+    deadline = time.monotonic() + timeout
+    while any(process_running(pid) for pid in pids):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise UpdateError("The old Reave bot is still running; stop it manually before starting another instance.")
+        time.sleep(min(0.1, remaining))
+    return pids
 
 
 def repository(value):
@@ -391,6 +471,7 @@ def _parser():
     parser.add_argument("--no-update", action="store_true", help="start without checking GitHub")
     parser.add_argument("--check-update", action="store_true", help="report changed bot files without downloading them")
     parser.add_argument("--update-only", action="store_true", help="download updates and exit without starting")
+    parser.add_argument("--restart", action="store_true", help="stop an existing bot from this checkout, then start it (Linux/Termux)")
     parser.add_argument("--strict-update", action="store_true", help="fail instead of starting locally when GitHub is unavailable")
     parser.add_argument("--repo", default=os.environ.get("REAVE_BOT_REPO", DEFAULT_REPOSITORY), help="GitHub OWNER/REPOSITORY")
     parser.add_argument("--branch", default=os.environ.get("REAVE_BOT_BRANCH", DEFAULT_BRANCH), help="GitHub branch or tag")
@@ -438,6 +519,14 @@ def main(argv=None):
     if not get_token(directory, interactive=not args.no_prompt):
         print("Set DISCORD_TOKEN in your environment, or run the launcher with --setup-token interactively. Never put the token in source or chat.", file=sys.stderr)
         return 1
+    if args.restart:
+        try:
+            stopped = stop_existing_bot(directory)
+        except (UpdateError, OSError) as error:
+            print(f"Could not restart the Reave bot: {error}", file=sys.stderr)
+            return 1
+        if stopped:
+            print("Stopped existing Reave bot process(es): " + ", ".join(map(str, stopped)) + ".", flush=True)
     try:
         return subprocess.call([sys.executable, str(directory / "bot.py")])
     except KeyboardInterrupt:

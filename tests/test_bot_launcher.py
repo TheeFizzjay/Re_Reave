@@ -219,6 +219,42 @@ class LauncherTests(unittest.TestCase):
             call.assert_not_called()
         self.assertIn("Starting with the local bot files", output.getvalue())
 
+    def test_restart_only_matches_python_bot_processes_in_this_checkout(self):
+        bot = self.root / "discord_bot"
+        bot.mkdir()
+        target = bot / "bot.py"
+        target.write_text("# bot\n")
+        proc = self.root / "proc"
+        proc.mkdir()
+        for pid, arguments in {
+            "101": [b"python3", str(target).encode()],
+            "102": [b"python3.11", str(self.root / "other" / "bot.py").encode()],
+            "103": [b"sh", b"-c", str(target).encode()],
+            "104": [b"python3", b"-m", b"py_compile", str(target).encode()],
+            "105": [b"python3", b"-c", b"pass", str(target).encode()],
+        }.items():
+            process = proc / pid
+            process.mkdir()
+            (process / "cmdline").write_bytes(b"\0".join(arguments) + b"\0")
+        self.assertEqual(launcher.bot_processes(bot, proc), [101])
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "restart process scanning uses Linux /proc")
+    def test_restart_stops_only_discovered_processes(self):
+        with patch.object(launcher, "bot_processes", return_value=[123, os.getpid()]), \
+                patch.object(launcher, "process_running", return_value=False), \
+                patch.object(launcher.os, "kill") as kill:
+            self.assertEqual(launcher.stop_existing_bot(self.root), [123])
+            kill.assert_called_once_with(123, launcher.signal.SIGTERM)
+
+    def test_restart_flag_stops_before_launch(self):
+        with patch.object(launcher, "bot_directory", return_value=self.root), patch.object(launcher, "load_environment"), \
+                patch.object(launcher, "ensure_dependencies", return_value=True), patch.object(launcher, "get_token", return_value="private"), \
+                patch.object(launcher, "stop_existing_bot", return_value=[123]) as stop, \
+                patch.object(launcher.subprocess, "call", return_value=0) as call, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(launcher.main(["--no-update", "--restart"]), 0)
+            stop.assert_called_once_with(self.root)
+            call.assert_called_once()
+
     def test_launchers_delegate_to_updater_and_termux_venv(self):
         root = Path(__file__).resolve().parents[1] / "discord_bot"
         windows = (root / "start-bot.bat").read_text()
