@@ -25,12 +25,14 @@ try:
     from .community import CommunityStore, SpamGuard
     from .features import handle_message, register_features
     from .automod import automod_timeout_worker, handle_conduct_message, register_review_views, renew_member_cases
+    from .gateway_diagnostics import configure_gateway_logging, diagnostics_enabled
 except ImportError:
     from events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
     from account_link import LinkError, link as link_account
     from community import CommunityStore, SpamGuard
     from features import handle_message, register_features
     from automod import automod_timeout_worker, handle_conduct_message, register_review_views, renew_member_cases
+    from gateway_diagnostics import configure_gateway_logging, diagnostics_enabled
 
 try:
     from .launcher import get_token, load_environment
@@ -769,6 +771,7 @@ async def poll(interaction: discord.Interaction, question: app_commands.Range[st
 def main():
     directory = os.path.dirname(os.path.abspath(__file__))
     load_environment(directory)
+    configure_gateway_logging(diagnostics_enabled())
     token = get_token(directory)
     if not token:
         raise SystemExit("Set DISCORD_TOKEN in your environment, or run start-bot.bat / start-termux.sh with --setup-token; never put it in source or chat.")

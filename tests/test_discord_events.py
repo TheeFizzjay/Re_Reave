@@ -2,6 +2,8 @@
 
 import asyncio
 import importlib.util
+import json
+import logging
 import os
 import subprocess
 import sys
@@ -259,6 +261,64 @@ if importlib.util.find_spec("discord"):
             self.assertEqual(len(guild.categories), 1)
             self.assertEqual(len(guild.categories[0].text_channels), 7)
             user.add_roles.assert_awaited_once()
+
+        def test_gateway_diagnostics_can_be_enabled_without_changing_the_token(self):
+            from discord_bot.bot import main
+            with patch.dict("os.environ", {"DISCORD_TOKEN": "test-token", "REAVE_BOT_GATEWAY_DIAGNOSTICS": "1"}), \
+                    patch("discord_bot.bot.configure_gateway_logging") as configure, \
+                    patch("discord_bot.bot.bot.run") as run:
+                main()
+            configure.assert_called_once_with(True)
+            run.assert_called_once_with("test-token")
+
+        async def test_real_gateway_events_are_filtered_without_exposing_secrets(self):
+            from discord.gateway import DiscordWebSocket, ReconnectWebSocket
+            from discord_bot.gateway_diagnostics import GatewayDiagnostics, configure_gateway_logging
+            logger = logging.getLogger("discord.gateway")
+            previous_level, previous_filters = logger.level, list(logger.filters)
+            try:
+                configure_gateway_logging(True)
+                socket = SimpleNamespace(close=AsyncMock())
+                websocket = DiscordWebSocket(socket, loop=asyncio.get_running_loop())
+                websocket.shard_id = None
+                websocket.shard_count = None
+                websocket.token = "private-token"
+                websocket._connection = SimpleNamespace(_activity=None, _status=None, _intents=discord.Intents.default())
+                websocket._initial_identify = True
+                websocket.call_hooks = AsyncMock()
+                websocket.send_as_json = AsyncMock()
+                websocket._discord_parsers = {"READY": lambda data: None}
+                with self.assertLogs("discord", level="DEBUG") as captured:
+                    await websocket.identify()
+                    websocket.sequence = 1
+                    websocket.session_id = "private-session"
+                    await websocket.resume()
+                    with self.assertRaises(ReconnectWebSocket) as invalidation:
+                        await websocket.received_message(json.dumps({"op": 9, "d": False}))
+                    self.assertFalse(invalidation.exception.resume)
+                    await websocket.received_message(json.dumps({"op": 0, "t": "READY", "s": 1,
+                        "d": {"session_id": "private-session", "resume_gateway_url": "wss://gateway.example/"}}))
+                output = "\n".join(captured.output)
+                self.assertIn("IDENTIFY", output)
+                self.assertIn("RESUME", output)
+                self.assertIn("session has been invalidated", output)
+                self.assertIn("has connected to Gateway", output)
+                self.assertNotIn("private-token", output)
+                self.assertNotIn("private-session", output)
+                self.assertNotIn("WebSocket Event", output)
+                identify, resume = [call.args[0] for call in websocket.send_as_json.await_args_list]
+                self.assertEqual(identify["op"], 2)
+                self.assertEqual(identify["d"]["token"], "private-token")
+                self.assertEqual(resume["op"], 6)
+                self.assertEqual(resume["d"]["session_id"], "private-session")
+            finally:
+                for current in list(logger.filters):
+                    if isinstance(current, GatewayDiagnostics):
+                        logger.removeFilter(current)
+                for original in previous_filters:
+                    if original not in logger.filters:
+                        logger.addFilter(original)
+                logger.setLevel(previous_level)
 
         def test_missing_message_content_intent_has_actionable_error(self):
             from discord_bot.bot import main

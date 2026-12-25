@@ -57,6 +57,14 @@ cd /storage/emulated/0/Download/reavebot/Re_Reave && sh discord_bot/start-termux
 
 If your checkout is elsewhere, change the `cd` path. The first command updates older launchers that do not yet know `--restart`; after that, `sh discord_bot/start-termux.sh --restart` alone is enough. `--restart` checks GitHub, then stops only bot processes from that checkout and starts the updated bot. It preserves `.env` and SQLite data; it does not stop other repositories or the relay. Normal `sh discord_bot/start-termux.sh` also checks for updates but does not stop an already-running instance.
 
+If `session has been invalidated` repeats and `Online. Invite link:` never appears, the bot warns after three consecutive invalidations. Check that no other copy is running with the same token (another Termux session, PC, or host). To see whether it is sending `IDENTIFY` (fresh login) or `RESUME` (existing session), run:
+
+```sh
+REAVE_BOT_GATEWAY_DIAGNOSTICS=1 sh discord_bot/start-termux.sh --restart
+```
+
+This mode shows safe gateway events and close codes, not raw payloads, tokens, or session IDs. If it still never reaches `READY`, share the diagnostic lines, not your `.env` or token. An explicit `401` is a token rejection; `4014` means privileged intents are disabled in Discord Developer Portal → Bot. The bot needs **Message Content Intent** and **Server Members Intent**.
+
 To save or replace the token without starting the bot:
 
 ```sh

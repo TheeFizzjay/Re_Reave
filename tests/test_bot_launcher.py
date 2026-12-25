@@ -57,6 +57,7 @@ class LauncherTests(unittest.TestCase):
     def test_managed_paths_are_whitelisted(self):
         self.assertEqual(launcher.managed_path("discord_bot/features.py"), "features.py")
         self.assertEqual(launcher.managed_path("discord_bot/automod.py"), "automod.py")
+        self.assertEqual(launcher.managed_path("discord_bot/gateway_diagnostics.py"), "gateway_diagnostics.py")
         self.assertIsNone(launcher.managed_path("discord_bot/level_roles.py"))
         self.assertEqual(launcher.managed_path("discord_bot/start-termux.sh"), "start-termux.sh")
         for path in ("client/Assembly.cs", "discord_bot/.env", "discord_bot/data/community.sqlite3", "discord_bot/.venv/python", "discord_bot/__pycache__/bot.pyc", "discord_bot/../escape.py", "discord_bot/a\\b.py", "discord_bot/config.json"):
