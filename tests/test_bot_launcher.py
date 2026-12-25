@@ -56,7 +56,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_managed_paths_are_whitelisted(self):
         self.assertEqual(launcher.managed_path("discord_bot/features.py"), "features.py")
-        self.assertEqual(launcher.managed_path("discord_bot/level_roles.py"), "level_roles.py")
+        self.assertEqual(launcher.managed_path("discord_bot/automod.py"), "automod.py")
+        self.assertIsNone(launcher.managed_path("discord_bot/level_roles.py"))
         self.assertEqual(launcher.managed_path("discord_bot/start-termux.sh"), "start-termux.sh")
         for path in ("client/Assembly.cs", "discord_bot/.env", "discord_bot/data/community.sqlite3", "discord_bot/.venv/python", "discord_bot/__pycache__/bot.pyc", "discord_bot/../escape.py", "discord_bot/a\\b.py", "discord_bot/config.json"):
             self.assertIsNone(launcher.managed_path(path))
@@ -93,6 +94,20 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(changed, ["bot.py"])
         self.assertEqual((self.root / "bot.py").read_bytes(), b"old\n")
         self.assertFalse(any("/git/blobs/" in url for url in github.requests))
+
+    def test_retired_level_role_module_is_backed_up_and_removed(self):
+        (self.root / "level_roles.py").write_bytes(b"old level rewards\n")
+        (self.root / "custom.py").write_bytes(b"keep custom\n")
+        github = FakeGitHub(self.files())
+        self.assertIn("level_roles.py", launcher.update(self.root, check=True, opener=github))
+        self.assertTrue((self.root / "level_roles.py").exists())
+        self.assertIn("level_roles.py", launcher.update(self.root, opener=github))
+        self.assertFalse((self.root / "level_roles.py").exists())
+        self.assertEqual((self.root / "custom.py").read_bytes(), b"keep custom\n")
+        backups = list((self.root / ".update-backups").glob("*/level_roles.py"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"old level rewards\n")
+        self.assertEqual(launcher.update(self.root, opener=github), [])
 
     def test_hash_failure_leaves_all_local_files_intact(self):
         (self.root / "bot.py").write_bytes(b"old bot\n")

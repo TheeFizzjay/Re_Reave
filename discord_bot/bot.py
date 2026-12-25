@@ -24,11 +24,13 @@ try:
     from .account_link import LinkError, link as link_account
     from .community import CommunityStore, SpamGuard
     from .features import handle_message, register_features
+    from .automod import automod_timeout_worker, handle_conduct_message, register_review_views, renew_member_cases
 except ImportError:
     from events import CHANNEL_NAMES, LOG_CATEGORY, LOG_CHANNELS, channel_slug, event_channels, event_display, loopback_host, sanitize, validate_event
     from account_link import LinkError, link as link_account
     from community import CommunityStore, SpamGuard
     from features import handle_message, register_features
+    from automod import automod_timeout_worker, handle_conduct_message, register_review_views, renew_member_cases
 
 try:
     from .launcher import get_token, load_environment
@@ -347,12 +349,14 @@ class Bot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
+        intents.members = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.lock = asyncio.Lock()
         self.event_queue = asyncio.Queue(maxsize=1000)
         self.event_worker = None
         self.command_sync_task = None
+        self.automod_worker = None
         self.event_http = None  # discord.Client owns `http`; do not overwrite its Discord API client.
         self.latest_online = {}
         self.online_messages = {}
@@ -397,9 +401,16 @@ class Bot(discord.Client):
     async def on_ready(self):
         if self.event_worker is None:
             self.event_worker = asyncio.create_task(self.consume_events())
+        if self.automod_worker is None or self.automod_worker.done():
+            self.automod_worker = asyncio.create_task(automod_timeout_worker(self))
+        register_review_views(self)
+        for guild in self.guilds:
+            cleared = self.community_store().clear_level_roles(guild.id)
+            if cleared:
+                logging.info("Cleared %s legacy level-role mappings in guild %s; Discord roles were not deleted.", cleared, guild.id)
         link = discord.utils.oauth_url(self.user.id, permissions=discord.Permissions(administrator=True),
                                        scopes=("bot", "applications.commands"))
-        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, !setupupdate (or /setupupdate) for existing channels, !levelroles for 50 level rewards, or /help for community and moderation commands.")
+        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, !setupupdate (or /setupupdate) for existing channels, or /help for community and moderation commands. Conduct automod is on by default.")
         if self.event_http:
             mode = "bearer token" if self.event_http.token else "loopback only; no token required"
             print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events ({mode})")
@@ -415,6 +426,11 @@ class Bot(discord.Client):
         content = message.content.strip()
         if content.casefold() == "!link" or content.casefold().startswith("!link "):
             if message.guild is not None:
+                try:
+                    if await handle_conduct_message(self, message):
+                        return
+                except Exception as error:
+                    logging.warning("Could not check a public link command for automod: %s", sanitize(str(error)))
                 if content.casefold() != "!link":
                     try:
                         await message.delete()
@@ -448,8 +464,39 @@ class Bot(discord.Client):
         except Exception as error:
             logging.warning("Could not process a community message: %s", sanitize(str(error)))
 
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if getattr(before, "content", "") == getattr(after, "content", ""):
+            return
+        try:
+            await handle_conduct_message(self, after, edited=True)
+        except Exception as error:
+            logging.warning("Could not check an edited message for automod: %s", sanitize(str(error)))
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        if getattr(payload, "cached_message", None) is not None or getattr(payload, "guild_id", None) is None or "content" not in getattr(payload, "data", {}):
+            return
+        guild = self.get_guild(payload.guild_id)
+        channel = guild.get_channel(payload.channel_id) if guild is not None else None
+        if channel is None:
+            channel = self.get_channel(payload.channel_id)
+        if channel is None or not hasattr(channel, "fetch_message"):
+            return
+        try:
+            message = await channel.fetch_message(payload.message_id)
+            await handle_conduct_message(self, message, edited=True)
+        except discord.NotFound:
+            return
+        except Exception as error:
+            logging.warning("Could not check an uncached edited message for automod: %s", sanitize(str(error)))
+
+    async def on_member_join(self, member: discord.Member):
+        try:
+            await renew_member_cases(self, member)
+        except Exception as error:
+            logging.warning("Could not restore an automod timeout after rejoin: %s", sanitize(str(error)))
+
     async def close(self):
-        for task in (self.event_worker, self.command_sync_task):
+        for task in (self.event_worker, self.command_sync_task, self.automod_worker):
             if task is not None:
                 task.cancel()
                 try:
@@ -728,7 +775,7 @@ def main():
     try:
         bot.run(token)
     except discord.PrivilegedIntentsRequired:
-        raise SystemExit("Enable Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents, save, and restart the bot.") from None
+        raise SystemExit("Enable Message Content Intent and Server Members Intent in Discord Developer Portal > Bot > Privileged Gateway Intents, save, and restart the bot.") from None
     except discord.LoginFailure:
         raise SystemExit(f"Discord rejected the bot token (401). Edit {os.path.join(directory, '.env')} or run the launcher with --setup-token. "
                          "In Discord Developer Portal > Bot, reset/copy the Bot Token (not the client secret). "

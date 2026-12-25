@@ -21,6 +21,9 @@ DEFAULT_SETTINGS = {
     "xp_cooldown": 60,
     "modlog_channel": None,
     "automod_enabled": False,
+    "conduct_enabled": True,
+    "profanity_enabled": True,
+    "bullying_enabled": True,
     "spam_limit": 5,
     "spam_seconds": 8,
     "mention_limit": 5,
@@ -28,7 +31,7 @@ DEFAULT_SETTINGS = {
     "automod_timeout": 0,
 }
 
-_BOOL_KEYS = {"levels_enabled", "level_announcements", "automod_enabled", "block_invites"}
+_BOOL_KEYS = {"levels_enabled", "level_announcements", "automod_enabled", "conduct_enabled", "profanity_enabled", "bullying_enabled", "block_invites"}
 _CHANNEL_KEYS = {"level_channel", "modlog_channel"}
 _RANGES = {"xp_min": (1, 100), "xp_max": (1, 100), "xp_cooldown": (0, 3600),
            "spam_limit": (0, 20), "spam_seconds": (2, 60), "mention_limit": (0, 20),
@@ -126,6 +129,17 @@ class CommunityStore:
                 target_name TEXT NOT NULL DEFAULT '', moderator_name TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(guild_id, case_id));
             CREATE INDEX IF NOT EXISTS mod_cases_target ON mod_cases(guild_id, target_id, active, case_id);
+            CREATE TABLE IF NOT EXISTS automod_cases (
+                guild_id TEXT NOT NULL, case_id INTEGER NOT NULL, target_id TEXT NOT NULL,
+                target_name TEXT NOT NULL DEFAULT '', message_id TEXT, channel_id TEXT,
+                message TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL, rule TEXT NOT NULL,
+                minutes INTEGER NOT NULL, indefinite INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending', timeout_applied INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL, expires_at REAL, reviewed_by TEXT, reviewed_name TEXT NOT NULL DEFAULT '',
+                reviewed_at REAL, last_error TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(guild_id, case_id));
+            CREATE INDEX IF NOT EXISTS automod_cases_target ON automod_cases(guild_id, target_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS automod_cases_message ON automod_cases(guild_id, message_id);
         """)
         self.connection.commit()
 
@@ -250,6 +264,95 @@ class CommunityStore:
         with self.lock:
             rows = self.connection.execute("SELECT level, role_id FROM level_roles WHERE guild_id=? ORDER BY level", (guild_id,)).fetchall()
         return [(row["level"], row["role_id"]) for row in rows]
+
+    def clear_level_roles(self, guild_id):
+        """Forget legacy reward mappings without deleting Discord roles or member assignments."""
+        guild_id = snowflake(guild_id)
+        with self.lock, self.connection:
+            rewards = self.connection.execute("DELETE FROM level_roles WHERE guild_id=?", (guild_id,)).rowcount
+            self.connection.execute("DELETE FROM preset_level_roles WHERE guild_id=?", (guild_id,))
+        return rewards
+
+    def save_automod_case(self, guild_id, case_id, target_id, *, target_name="", message_id=None, channel_id=None,
+                          message="", severity, rule, minutes, indefinite=False, timeout_applied=False,
+                          created_at=None, expires_at=None, last_error=""):
+        guild_id, target_id = snowflake(guild_id), snowflake(target_id)
+        if isinstance(case_id, bool) or not isinstance(case_id, int) or case_id < 1:
+            raise ValueError("Invalid automod case ID.")
+        if severity not in {"mild", "severe"} or rule not in {"test", "profanity", "bullying", "harassment"}:
+            raise ValueError("Invalid automod severity or rule.")
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 1:
+            raise ValueError("Invalid automod timeout.")
+        message_id = snowflake(message_id) if message_id is not None else None
+        channel_id = snowflake(channel_id) if channel_id is not None else None
+        created_at = time.time() if created_at is None else float(created_at)
+        with self.lock, self.connection:
+            self.connection.execute("INSERT INTO automod_cases(guild_id, case_id, target_id, target_name, message_id, channel_id, message, severity, rule, minutes, indefinite, timeout_applied, created_at, expires_at, last_error) "
+                                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    (guild_id, case_id, target_id, str(target_name)[:80], message_id, channel_id, str(message)[:2000], severity, rule,
+                                     minutes, int(indefinite), int(timeout_applied), created_at, expires_at, str(last_error)[:500]))
+        return self.automod_case(guild_id, case_id)
+
+    def automod_case(self, guild_id, case_id):
+        guild_id = snowflake(guild_id)
+        with self.lock:
+            row = self.connection.execute("SELECT * FROM automod_cases WHERE guild_id=? AND case_id=?", (guild_id, int(case_id))).fetchone()
+        return dict(row) if row else None
+
+    def automod_case_for_message(self, guild_id, message_id):
+        guild_id = snowflake(guild_id)
+        if message_id is None:
+            return None
+        message_id = snowflake(message_id)
+        with self.lock:
+            row = self.connection.execute("SELECT * FROM automod_cases WHERE guild_id=? AND message_id=? ORDER BY case_id DESC LIMIT 1", (guild_id, message_id)).fetchone()
+        return dict(row) if row else None
+
+    def automod_cases(self, guild_id=None, *, active_only=False):
+        query = "SELECT * FROM automod_cases"
+        args = []
+        conditions = []
+        if guild_id is not None:
+            conditions.append("guild_id=?")
+            args.append(snowflake(guild_id))
+        if active_only:
+            conditions.append("status IN ('pending','kept')")
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY created_at DESC, case_id DESC"
+        with self.lock:
+            rows = self.connection.execute(query, args).fetchall()
+        return [dict(row) for row in rows]
+
+    def recent_conduct_cases(self, guild_id, target_id, since):
+        guild_id, target_id = snowflake(guild_id), snowflake(target_id)
+        with self.lock:
+            rows = self.connection.execute("SELECT * FROM automod_cases WHERE guild_id=? AND target_id=? AND created_at>=? "
+                                           "AND severity='mild' AND rule IN ('profanity','bullying','harassment') ORDER BY created_at DESC",
+                                           (guild_id, target_id, float(since))).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_automod_case(self, guild_id, case_id, **updates):
+        guild_id = snowflake(guild_id)
+        allowed = {"status", "timeout_applied", "expires_at", "reviewed_by", "reviewed_name", "reviewed_at", "last_error"}
+        if not updates or set(updates) - allowed:
+            raise ValueError("Invalid automod case update.")
+        values = dict(updates)
+        if "status" in values and values["status"] not in {"pending", "kept", "released", "banned"}:
+            raise ValueError("Invalid automod case status.")
+        if "reviewed_by" in values and values["reviewed_by"] is not None:
+            values["reviewed_by"] = snowflake(values["reviewed_by"])
+        if "timeout_applied" in values:
+            values["timeout_applied"] = int(bool(values["timeout_applied"]))
+        if "reviewed_name" in values:
+            values["reviewed_name"] = str(values["reviewed_name"])[:80]
+        if "last_error" in values:
+            values["last_error"] = str(values["last_error"])[:500]
+        assignments = ", ".join(f"{key}=?" for key in values)
+        with self.lock, self.connection:
+            self.connection.execute(f"UPDATE automod_cases SET {assignments} WHERE guild_id=? AND case_id=?",
+                                    (*values.values(), guild_id, int(case_id)))
+        return self.automod_case(guild_id, case_id)
 
     def add_case(self, guild_id, target_id, moderator_id, action, reason, *, target_name="", moderator_name="", now=None):
         guild_id, target_id, moderator_id = snowflake(guild_id), snowflake(target_id), snowflake(moderator_id)

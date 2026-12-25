@@ -1,6 +1,6 @@
 # Reave Revival Discord bot
 
-This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `/link`, `!setupupdate` and `/setupupdate`, private developer logs, a loopback-by-default event receiver, persistent XP/levels and role rewards, moderation and optional automod, reports, announcements, and community utilities. Normal VR clients forward through the relay, not directly to Discord.
+This is the setup bot you supplied, with the original roles, channels, posts, `/make`, `/suggest`, `/bug`, and `/poll` preserved. It also adds `/link`, `!setupupdate` and `/setupupdate`, private developer logs, a loopback-by-default event receiver, persistent XP/levels, conduct automod with administrator review, moderation, reports, announcements, and community utilities. Normal VR clients forward through the relay, not directly to Discord.
 
 ## Install
 
@@ -12,7 +12,7 @@ python -m pip install -r discord_bot/requirements.txt
 
 On Windows, double-click `discord_bot/start-bot.bat`. It selects Python 3.10+, checks GitHub for bot updates, installs missing/changed dependencies, and starts the bot. It prompts privately for `DISCORD_TOKEN` on first launch and saves it to `discord_bot/.env`; that file is ignored by Git. If you already have the bot in a separate folder, put the updated `.bat` and `launcher.py` beside `bot.py`; the `.bat` can bootstrap `launcher.py` from GitHub if it is missing and online. If you run `bot.py` directly and see `No module named 'discord'`, run `py -3 -m pip install "discord.py>=2.4,<3"` (or `python -m pip install "discord.py>=2.4,<3"` if `py` is unavailable), then restart the bot. Use the same interpreter for installation and launch.
 
-Create a Discord application/bot in the Discord Developer Portal, enable the bot, and invite it to your server using the link printed by the script. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** so `!setupupdate` can read ordinary guild messages; save and restart the bot. Keep the bot token private; do not put it in source or chat.
+Create a Discord application/bot in the Discord Developer Portal, enable the bot, and invite it to your server using the link printed by the script. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** (for prefix commands, XP, and conduct filtering) and **Server Members Intent** (to notify every administrator); save and restart the bot. Keep the bot token private; do not put it in source or chat.
 
 Windows PowerShell:
 
@@ -61,7 +61,7 @@ On Windows: `start-bot.bat --setup-token`. On Linux/macOS, `sh discord_bot/start
 
 ## Automatic GitHub updates
 
-Every normal launch checks `TheeFizzjay/Re_Reave` on branch `arena/2c7706d6-re-reave` (the branch containing this bot). It downloads only managed bot source, requirements, documentation and launcher scripts from GitHub's API; it verifies each Git blob hash before writing. It does not download the game, client DLL, or relay files. Local `.env`, SQLite data, and unrelated files are never overwritten; changed managed files are backed up under `discord_bot/.update-backups/`. Git is not required once the bot folder is installed. If Windows locks the currently running `.bat` during a future wrapper update, the other bot files still update and the new wrapper is saved under `.update-backups/`; run `py -3 launcher.py --update-only` from the bot folder outside the `.bat` to apply it.
+Every normal launch checks `TheeFizzjay/Re_Reave` on branch `arena/2c7706d6-re-reave` (the branch containing this bot). It downloads only managed bot source, requirements, documentation and launcher scripts from GitHub's API; it verifies each Git blob hash before writing. It does not download the game, client DLL, or relay files. Local `.env`, SQLite data, and unrelated files are never overwritten; changed managed files and the retired `level_roles.py` are backed up under `discord_bot/.update-backups/`. Git is not required once the bot folder is installed. If Windows locks the currently running `.bat` during a future wrapper update, the other bot files still update and the new wrapper is saved under `.update-backups/`; run `py -3 launcher.py --update-only` from the bot folder outside the `.bat` to apply it.
 
 - `--check-update`: report changes without downloading or starting.
 - `--update-only`: download updates and exit.
@@ -84,12 +84,11 @@ Examples: `start-bot.bat --check-update` (Windows) or `sh discord_bot/start-term
 
 - `/rank [member]` privately shows level, total XP, progress and server rank. `/leaderboard` posts the top 10 in the channel. Prefix aliases: `!rank [@member]` and `!leaderboard`.
 - Members earn 15–25 XP per message with a 60-second cooldown by default. Bots, DMs, empty messages and `!` commands are excluded. Level 1 starts at 0 XP; level 2 is 100 XP, level 3 is 300 XP; the formula is `50 × (level − 1) × level`.
-- `/levelconfig` lets admins change XP, cooldown, announcements and an optional announcement channel. Announcements default to the channel where the member leveled up. `/levelrole action:add level:5 role:@Role` sets a custom reward; `action:list` lists configured rewards and `action:remove level:5` removes a mapping (not the Discord role). Rewards must be below the bot and cannot grant moderation/admin permissions. `/resetxp` requires `confirm:true` and reconciles that member's rewards to level 1.
-- `/levelroles` (or `!levelroles`) is the admin setup for **50 role rewards**, levels 1–50. The first five roles are literally `1`, `2`, `3`, `4`, `5`; then come themed names such as `🔥 Ember Scout`, `🌫️ Ash Walker`, `🐉 Dragonkin`, `🌠 Astral Knight` and `🏆 Reave Legend`. Use `/levelroles action:list page:1` (pages 1–5) or `!levelroles list 1` to see all names without creating anything. The default setup creates missing roles with colors and no permissions; it reuses safe matching roles, preserves custom rewards, and is safe to rerun without duplicates. It does not alter existing roles or their permissions. The bot needs **Manage Roles** and its highest role must be above the rewards; if a matching role is unsafe or Discord rejects creation, setup reports it and can be rerun.
-- Only the **highest eligible configured reward** stays active; previous reward roles are removed automatically, while unrelated roles are left alone. Setup backfills saved XP and cached members; `/levelroles action:sync` (or `!levelroles sync`) retries them, and `/levelroles action:sync member:@Member` (or `!levelroles sync @Member`) syncs one member. Other members are synced on their next message; no Server Members Intent is required. If Discord refuses a replacement role, the previous reward is kept and retried on a later message or sync.
+- `/levelconfig` lets admins change XP, cooldown, announcements and an optional announcement channel. Announcements default to the channel where the member leveled up. `/resetxp` requires `confirm:true`.
+- Automatic level roles were removed. The bot clears old level-role mappings on startup, but does not delete Discord roles or remove roles already assigned to members; manage those manually in Discord. The original `/make` roles and role picker are unchanged.
 - `/help` lists commands; `!help` works before slash sync. `/ping`, `/serverinfo`, `/userinfo [member]`, `/avatar [member]`, `/report`, and `/announce` are also available. `/report` goes privately to `🚨・reports` (or the configured `/modlog` channel); `/announce` posts without pinging everyone.
 
-XP, settings, role rewards and moderation cases are stored per Discord server in `discord_bot/data/community.sqlite3`. Set `REAVE_BOT_DB` to change the path. Stop the bot before copying/backing up the database. No Server Members Intent is required for these features; Message Content Intent is still required for prefix commands and XP.
+XP, settings, automod cases and moderation history are stored per Discord server in `discord_bot/data/community.sqlite3`. Set `REAVE_BOT_DB` to change the path. Stop the bot before copying/backing up the database. Message Content Intent is required for prefix commands, XP and conduct filtering; Server Members Intent is required to find and notify all administrators.
 
 ## Moderation and automod
 
@@ -104,9 +103,14 @@ XP, settings, role rewards and moderation cases are stored per Discord server in
 | `/purge` | Manage Messages; 1–100 recent messages, optionally from one member; Discord only bulk-deletes messages under 14 days |
 | `/slowmode` | Manage Channels; 0–21,600 seconds, 0 disables |
 | `/modlog` | Manage Server; choose a staff-only channel; otherwise the existing `📋・mod-log` is used if present |
-| `/automod` | Manage Server; disabled by default; optional spam, excessive mentions, invite blocking and 0–60 minute timeout |
+| `/automod` | Manage Server; conduct/profanity/bullying are on by default; optional spam, excessive mentions, invite blocking and 0–60 minute spam timeout |
+| `/automodcase case_id:<id> action:<release\|keep\|ban>` | Administrator only; fallback for alert buttons; `confirm:true` is required for ban |
 
-Slash moderation replies are private and cases are logged to the staff mod-log when available. Prefix `!warn`/`!warnings` attempts to delete the command and DM the moderator; use slash commands if DMs are disabled. The bot checks Discord permissions and role hierarchy; its role must be above targets, and it cannot moderate the server owner. Place the bot role above members it should moderate. `/automod` defaults to 5 messages in 8 seconds, 5 mentions, invite blocking off, and delete-only (no timeout); staff with moderation/message-management permissions are exempt. Repeated violations are deleted, while audit entries/timeouts are throttled to avoid floods.
+Slash moderation replies are private and cases are logged to the staff mod-log when available. Prefix `!warn`/`!warnings` attempts to delete the command and DM the moderator; use slash commands if DMs are disabled. The bot checks Discord permissions and role hierarchy; its role must be above targets. Discord does not allow bots to timeout or ban the server owner, so owner violations are still deleted, logged and reported, but cannot be timed out by the bot.
+
+Conduct automod applies to **everyone, including administrators and moderators**. Profanity and targeted bullying such as `you suck` get a **5-minute timeout** and a reminder to be nice. Threats, hate speech, serious harassment, or repeated abuse get a **9,999,999-minute policy**: Discord caps an individual timeout at 28 days, so the bot renews it in 28-day chunks until an administrator releases or bans the member, or the requested duration ends. The bot also checks edited messages. Send `736237362827` in a server channel to test the 5-minute flow; it is a real trigger, so use it only when ready (the test works for admins too).
+
+Every administrator is notified by DM when possible; the same alert is posted to `/modlog`, `📋・mod-log`, or `🚨・reports` when available. Alerts include the person, original message, channel, timestamp, timeout, and buttons to **Release timeout**, **Keep timeout**, or **Ban** (ban asks for confirmation). If DMs are closed, the staff-channel alert mentions the affected administrators. Enable **Server Members Intent** so the bot can find all admins. The existing spam/mention/invite filters remain opt-in via `/automod enabled:true`; they are not exempt for staff. Repeated spam is deleted and audit entries/timeouts are throttled to avoid floods.
 
 ## Private log category
 

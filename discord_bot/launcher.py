@@ -25,6 +25,7 @@ API = "https://api.github.com"
 BOT_PREFIX = "discord_bot/"
 SUFFIXES = {".py", ".md", ".txt", ".bat", ".sh"}
 SKIP_DIRS = {"data", "__pycache__", ".venv", ".update-backups", ".git", "node_modules"}
+RETIRED_FILES = {"level_roles.py"}
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -58,7 +59,7 @@ def managed_path(path):
     parts = PurePosixPath(relative).parts
     if not parts or any(part in {"", ".", ".."} or part.startswith(".") or part in SKIP_DIRS for part in parts):
         return None
-    if parts[-1] in {".env", "config.json", "settings.json"} or PurePosixPath(relative).suffix.casefold() not in SUFFIXES:
+    if relative in RETIRED_FILES or parts[-1] in {".env", "config.json", "settings.json"} or PurePosixPath(relative).suffix.casefold() not in SUFFIXES:
         return None
     return relative
 
@@ -185,8 +186,15 @@ def update(directory, repo=DEFAULT_REPOSITORY, ref=DEFAULT_BRANCH, *, check=Fals
             if git_blob_hash(local) == sha or (Path(relative).suffix.casefold() != ".sh" and git_blob_hash(_canonical(relative, local)) == sha):
                 continue
         changed.append((relative, sha, executable, destination))
-    if check or not changed:
-        return [relative for relative, _, _, _ in changed]
+    retired = {}
+    for relative in sorted(RETIRED_FILES):
+        destination = _safe_destination(directory, relative)
+        if destination.exists() or destination.is_symlink():
+            if not destination.is_file():
+                raise UpdateError(f"Refusing to remove a non-file bot path: {relative}")
+            retired[relative] = destination
+    if check or not (changed or retired):
+        return [relative for relative, _, _, _ in changed] + list(retired)
     changed.sort(key=lambda item: (item[0] == "start-bot.bat", item[0]))
     downloaded = {}
     for relative, sha, executable, destination in changed:
@@ -194,6 +202,8 @@ def update(directory, repo=DEFAULT_REPOSITORY, ref=DEFAULT_BRANCH, *, check=Fals
         if destination.exists() and same_content(relative, destination.read_bytes(), data):
             continue
         downloaded[relative] = (data, executable, destination)
+    for relative, destination in retired.items():
+        downloaded[relative] = (None, False, destination)
     if not downloaded:
         return []
     backup_root = directory / ".update-backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -209,8 +219,11 @@ def update(directory, repo=DEFAULT_REPOSITORY, ref=DEFAULT_BRANCH, *, check=Fals
     applied = []
     for relative, (data, executable, destination) in downloaded.items():
         try:
-            mode = 0o755 if executable else (stat.S_IMODE(destination.stat().st_mode) if destination.exists() else 0o644)
-            atomic_write(destination, _output_bytes(relative, data), mode=mode)
+            if data is None:
+                destination.unlink()
+            else:
+                mode = 0o755 if executable else (stat.S_IMODE(destination.stat().st_mode) if destination.exists() else 0o644)
+                atomic_write(destination, _output_bytes(relative, data), mode=mode)
             applied.append(relative)
         except OSError as error:
             if os.name == "nt" and relative == "start-bot.bat" and isinstance(error, PermissionError):
