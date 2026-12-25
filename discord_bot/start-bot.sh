@@ -20,9 +20,16 @@ fi
 case "${PREFIX:-}" in *com.termux*) TERMUX=1 ;; *) TERMUX=${TERMUX_VERSION:+1} ;; esac
 if [ "${REAVE_BOT_VENV:-$TERMUX}" = "1" ]; then
   VENV=${REAVE_BOT_VENV_PATH:-$SCRIPT_DIR/.venv}
+  if [ "${TERMUX:-0}" = "1" ] && [ -z "${REAVE_BOT_VENV_PATH:-}" ]; then
+    VENV="${HOME:-${PREFIX:-$SCRIPT_DIR}}/.local/share/reave-bot/venv"
+  fi
   if [ ! -x "$VENV/bin/python" ]; then
-    echo "Creating the bot's private Python environment..."
-    if ! "$PYTHON" -m venv "$VENV"; then
+    echo "Creating the bot's Python environment at $VENV..."
+    if [ "${TERMUX:-0}" = "1" ]; then
+      if ! mkdir -p "$(dirname "$VENV")" || ! "$PYTHON" -m venv --system-site-packages "$VENV"; then
+        echo "Could not create a virtual environment; using the system Python instead." >&2
+      fi
+    elif ! "$PYTHON" -m venv "$VENV"; then
       echo "Could not create a virtual environment; using the system Python instead." >&2
     fi
   fi

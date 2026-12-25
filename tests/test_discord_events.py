@@ -267,6 +267,18 @@ if importlib.util.find_spec("discord"):
                 with self.assertRaisesRegex(SystemExit, "Enable Message Content Intent"):
                     main()
 
+        def test_rejected_token_has_actionable_error_without_echoing_it(self):
+            from discord_bot.bot import main
+            with patch.dict("os.environ", {"DISCORD_TOKEN": "private-invalid-token"}), \
+                    patch("discord_bot.bot.bot.run", side_effect=discord.LoginFailure("invalid")):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+            message = str(error.exception)
+            self.assertIn("401", message)
+            self.assertIn(".env", message)
+            self.assertIn("Bot Token", message)
+            self.assertNotIn("private-invalid-token", message)
+
         async def test_prefix_works_while_slash_sync_is_pending(self):
             from discord_bot.bot import Bot
             instance = Bot()

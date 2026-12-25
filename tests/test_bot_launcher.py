@@ -146,6 +146,36 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(os.environ["DISCORD_TOKEN"], "environment-token")
             self.assertEqual(os.environ["REAVE_DISCORD_GUILD_ID"], "123")
 
+    def test_repo_root_env_is_fallback_but_bot_local_wins(self):
+        bot = self.root / "discord_bot"
+        bot.mkdir()
+        (self.root / ".env").write_text("DISCORD_TOKEN=root-token\nREAVE_DISCORD_GUILD_ID=123\n")
+        with patch.dict(os.environ, {}, clear=True):
+            launcher.load_environment(bot)
+            self.assertEqual(os.environ["DISCORD_TOKEN"], "root-token")
+            self.assertEqual(os.environ["REAVE_DISCORD_GUILD_ID"], "123")
+        (bot / ".env").write_text("DISCORD_TOKEN=bot-token\n")
+        with patch.dict(os.environ, {}, clear=True):
+            launcher.load_environment(bot)
+            self.assertEqual(os.environ["DISCORD_TOKEN"], "bot-token")
+            self.assertEqual(os.environ["REAVE_DISCORD_GUILD_ID"], "123")
+        (bot / ".env").write_text("DISCORD_TOKEN=\n")
+        with patch.dict(os.environ, {}, clear=True):
+            launcher.load_environment(bot)
+            self.assertEqual(os.environ["DISCORD_TOKEN"], "root-token")
+
+    def test_token_path_flag_prints_path_without_token_or_network(self):
+        output = io.StringIO()
+        with patch.object(launcher, "bot_directory", return_value=self.root), patch.object(launcher, "load_environment"), \
+                patch.object(launcher, "update", side_effect=AssertionError("unexpected network")), contextlib.redirect_stdout(output):
+            self.assertEqual(launcher.main(["--token-path"]), 0)
+        self.assertEqual(output.getvalue().strip(), str(self.root / ".env"))
+
+    def test_shared_storage_chmod_failure_does_not_block_token_or_updates(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(launcher.os, "chmod", side_effect=PermissionError("not supported")):
+            path = launcher.write_token(self.root, "private-token")
+        self.assertEqual(path.read_text(), "DISCORD_TOKEN=private-token\n")
+
     def test_dependency_hash_triggers_reinstall_only_when_changed(self):
         (self.root / "requirements.txt").write_text("discord.py>=2.4,<3\n")
         with patch.object(launcher, "_requirements_satisfied", return_value=True), patch.object(launcher.subprocess, "run") as run:
@@ -182,6 +212,9 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("api.github.com/repos/", windows)
         self.assertIn('"$SCRIPT_DIR/launcher.py" "$@"', shell)
         self.assertIn("-m venv", shell)
+        self.assertIn("--system-site-packages", shell)
+        self.assertIn("/.local/share/reave-bot/venv", shell)
+        self.assertIn("HOME", shell)
         self.assertIn("termux-wake-lock", termux)
 
 

@@ -729,6 +729,10 @@ def main():
         bot.run(token)
     except discord.PrivilegedIntentsRequired:
         raise SystemExit("Enable Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents, save, and restart the bot.") from None
+    except discord.LoginFailure:
+        raise SystemExit(f"Discord rejected the bot token (401). Edit {os.path.join(directory, '.env')} or run the launcher with --setup-token. "
+                         "In Discord Developer Portal > Bot, reset/copy the Bot Token (not the client secret). "
+                         "If DISCORD_TOKEN is exported in your shell, it overrides .env. Never share the token.") from None
 
 
 if __name__ == "__main__":

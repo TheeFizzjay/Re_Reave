@@ -47,15 +47,17 @@ cd Re_Reave
 sh discord_bot/start-termux.sh
 ```
 
-The script creates an isolated `.venv`, checks GitHub, installs/updates dependencies, and prompts for the token if it is not already set. It also requests a Termux wake lock when `termux-wake-lock` is available; set `REAVE_BOT_WAKE_LOCK=0` to disable that. If the wake-lock command is missing, it is optional: install `termux-api` and the Termux:API Android companion app if you want it. Android can still stop Termux in the background; keep it open and exempt it from battery optimization if you want it to stay online. A phone is not a 24/7 guarantee; use a VPS if you need that.
+The script creates a venv under Termux home (`$HOME/.local/share/reave-bot/venv`), checks GitHub, installs/updates dependencies, and prompts for the token if it is not already set. The venv stays off Android shared storage because `/storage/emulated/0` cannot create the symlink Python needs; it can reuse already-installed Termux packages. Set `REAVE_BOT_VENV_PATH` to override the location, or `REAVE_BOT_VENV=0` to use system Python. It also requests a Termux wake lock when `termux-wake-lock` is available; set `REAVE_BOT_WAKE_LOCK=0` to disable that. If the wake-lock command is missing, it is optional: install `termux-api` and the Termux:API Android companion app if you want it. Android can still stop Termux in the background; keep it open and exempt it from battery optimization if you want it to stay online. A phone is not a 24/7 guarantee; use a VPS if you need that.
 
 To save or replace the token without starting the bot:
 
 ```sh
 sh discord_bot/start-termux.sh --setup-token
+# Show the exact token file path without printing its contents:
+sh discord_bot/start-termux.sh --token-path
 ```
 
-On Windows: `start-bot.bat --setup-token`. On Linux/macOS, `sh discord_bot/start-bot.sh` works too. The token is never printed or uploaded. Do not share `.env` or `data/`.
+On Windows: `start-bot.bat --setup-token`. On Linux/macOS, `sh discord_bot/start-bot.sh` works too. The canonical file is `discord_bot/.env` (beside `bot.py`); from the repository root, use `nano discord_bot/.env`. A repository-root `.env` is read only as a fallback when the bot-local file does not provide that setting. `--token-path` prints the canonical path without showing the token. If Discord returns `401 Unauthorized`, reset/copy the **Bot Token** in Discord Developer Portal → Bot (not the client secret), then replace it in the canonical file; an exported `DISCORD_TOKEN` overrides `.env`. The token is never printed or uploaded. Do not share `.env` or `data/`.
 
 ## Automatic GitHub updates
 

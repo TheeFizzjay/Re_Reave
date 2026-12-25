@@ -159,10 +159,15 @@ def atomic_write(path, data, *, mode=None):
     try:
         with os.fdopen(fd, "wb") as output:
             output.write(data)
-        if mode is not None and os.name != "nt":
-            os.chmod(temporary, mode)
-        elif path.exists() and os.name != "nt":
-            os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+        if os.name != "nt":
+            try:
+                if mode is not None:
+                    os.chmod(temporary, mode)
+                elif path.exists():
+                    os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+            except (OSError, NotImplementedError):
+                # Android shared storage may reject chmod; mkstemp still creates a private file when supported.
+                pass
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -231,32 +236,44 @@ def env_file(directory):
     return Path(directory) / ".env"
 
 
+def env_files(directory):
+    directory = Path(directory)
+    paths = [env_file(directory)]
+    if directory.name == "discord_bot":
+        parent = directory.parent / ".env"
+        if parent.is_file() and parent.resolve() != paths[0].resolve():
+            paths.append(parent)
+    return paths
+
+
 def load_environment(directory):
-    path = env_file(directory)
-    if not path.is_file():
-        return
-    try:
-        contents = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return
-    for line in contents.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for path in env_files(directory):
+        if not path.is_file():
             continue
-        if line.startswith("export "):
-            line = line[7:].lstrip()
-        if "=" not in line:
+        try:
+            contents = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
             continue
-        key, value = line.split("=", 1)
-        key, value = key.strip(), value.strip()
-        if not _ENV_KEY.fullmatch(key) or not (key == "DISCORD_TOKEN" or key.startswith("REAVE_")):
-            continue
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        else:
-            value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
-        if key not in os.environ:
-            os.environ[key] = value
+        for line in contents.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if not _ENV_KEY.fullmatch(key) or not (key == "DISCORD_TOKEN" or key.startswith("REAVE_")):
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+            if key == "DISCORD_TOKEN" and not value.strip():
+                continue
+            if key not in os.environ or (key == "DISCORD_TOKEN" and not os.environ[key].strip()):
+                os.environ[key] = value
 
 
 def write_token(directory, token):
@@ -292,7 +309,13 @@ def get_token(directory, *, interactive=True, force=False):
     except (OSError, ValueError) as error:
         print(f"Could not save token: {error}", file=sys.stderr)
         return ""
-    print(f"Token saved privately in {path}. It is not uploaded to GitHub.")
+    print(f"Token saved in {path}. It is not uploaded to GitHub.")
+    if os.name != "nt":
+        try:
+            if stat.S_IMODE(path.stat().st_mode) & 0o077:
+                print("Warning: this filesystem did not allow private .env permissions; keep the file private and do not share it.", file=sys.stderr)
+        except OSError:
+            pass
     return token
 
 
@@ -359,6 +382,7 @@ def _parser():
     parser.add_argument("--repo", default=os.environ.get("REAVE_BOT_REPO", DEFAULT_REPOSITORY), help="GitHub OWNER/REPOSITORY")
     parser.add_argument("--branch", default=os.environ.get("REAVE_BOT_BRANCH", DEFAULT_BRANCH), help="GitHub branch or tag")
     parser.add_argument("--setup-token", action="store_true", help="save a Discord token privately and exit")
+    parser.add_argument("--token-path", action="store_true", help="show the bot token file path without printing the token")
     parser.add_argument("--no-prompt", action="store_true", help="do not prompt for a missing token")
     parser.add_argument("--no-deps", action="store_true", help="skip dependency installation (for automation)")
     return parser
@@ -368,6 +392,9 @@ def main(argv=None):
     directory = bot_directory()
     load_environment(directory)
     args = _parser().parse_args(argv)
+    if args.token_path:
+        print(env_file(directory))
+        return 0
     if args.setup_token:
         if not get_token(directory, interactive=not args.no_prompt, force=True):
             print("No token saved. Run this command interactively or set DISCORD_TOKEN in your environment.", file=sys.stderr)
