@@ -6,7 +6,7 @@ This repository contains three matching pieces:
 | --- | --- | --- |
 | **Headless server** | Accepts TCP connections, rooms, shared-token handshakes and player camera positions; stores community accounts and Discord links in SQLite | `server/reave_server.py` |
 | **Client mod** | MelonLoader IL2CPP mod with a VR login/account screen, relay connection, peer markers and sanitized game diagnostics from normal VR launches | `client/ReaveCommunity.Client.dll` (prebuilt), `client/` (source) |
-| **Discord bot** | Preserves your Revival setup bot and adds `/link`, `!setupupdate` / `/setupupdate`, developer-only logs, persistent levels/role rewards, moderation/automod and Windows/Termux auto-updating launchers | `discord_bot/bot.py` |
+| **Discord bot** | Preserves your Revival setup bot and adds `/link`, `!setupupdate` / `/setupupdate`, developer-only logs, persistent levels and 50 optional role rewards (`/levelroles`), moderation/automod and Windows/Termux auto-updating launchers | `discord_bot/bot.py` |
 
 **Important:** this is a working community relay/peer overlay, **not a restoration of Alta's original game server**. The new username/password accounts are community accounts only; they do not authenticate with Alta or bypass its original login, matchmaking, raid simulation, combat, AI, loot, or inventory persistence. The supplied `Assembly-CSharp.dll` is an IL2CPP interop wrapper: it contains UI/helpers, not the original networking implementation. The client is compiled and tested against the included server; no Windows Reave executable or headset was available here, so the original game-entry error and VR rendering have not been verified in-game.
 

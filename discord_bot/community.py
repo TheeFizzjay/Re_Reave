@@ -116,6 +116,9 @@ class CommunityStore:
             CREATE TABLE IF NOT EXISTS level_roles (
                 guild_id TEXT NOT NULL, level INTEGER NOT NULL, role_id TEXT NOT NULL,
                 PRIMARY KEY(guild_id, level));
+            CREATE TABLE IF NOT EXISTS preset_level_roles (
+                guild_id TEXT NOT NULL, level INTEGER NOT NULL, role_id TEXT NOT NULL,
+                PRIMARY KEY(guild_id, level));
             CREATE TABLE IF NOT EXISTS mod_cases (
                 guild_id TEXT NOT NULL, case_id INTEGER NOT NULL, target_id TEXT NOT NULL,
                 moderator_id TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
@@ -201,12 +204,18 @@ class CommunityStore:
                                            "ORDER BY xp DESC, user_id ASC LIMIT ?", (guild_id, limit)).fetchall()
         return [{"user_id": row["user_id"], "name": row["name"], **progress(row["xp"])} for row in rows]
 
+    def level_members(self, guild_id):
+        guild_id = snowflake(guild_id)
+        with self.lock:
+            rows = self.connection.execute("SELECT user_id FROM levels WHERE guild_id=? ORDER BY xp DESC, user_id", (guild_id,)).fetchall()
+        return [row["user_id"] for row in rows]
+
     def reset_xp(self, guild_id, user_id):
         guild_id, user_id = snowflake(guild_id), snowflake(user_id)
         with self.lock, self.connection:
             self.connection.execute("DELETE FROM levels WHERE guild_id=? AND user_id=?", (guild_id, user_id))
 
-    def set_level_role(self, guild_id, level, role_id):
+    def set_level_role(self, guild_id, level, role_id, *, preset=False):
         guild_id, role_id = snowflake(guild_id), snowflake(role_id)
         if isinstance(level, bool) or not isinstance(level, int) or not 1 <= level <= 1000:
             raise ValueError("Level must be 1–1000.")
@@ -214,6 +223,12 @@ class CommunityStore:
             self.connection.execute("INSERT INTO level_roles(guild_id, level, role_id) VALUES(?, ?, ?) "
                                     "ON CONFLICT(guild_id, level) DO UPDATE SET role_id=excluded.role_id",
                                     (guild_id, level, role_id))
+            if preset:
+                self.connection.execute("INSERT INTO preset_level_roles(guild_id, level, role_id) VALUES(?, ?, ?) "
+                                        "ON CONFLICT(guild_id, level) DO UPDATE SET role_id=excluded.role_id",
+                                        (guild_id, level, role_id))
+            else:
+                self.connection.execute("DELETE FROM preset_level_roles WHERE guild_id=? AND level=?", (guild_id, level))
 
     def remove_level_role(self, guild_id, level):
         guild_id = snowflake(guild_id)
@@ -221,7 +236,14 @@ class CommunityStore:
             raise ValueError("Level must be 1–1000.")
         with self.lock, self.connection:
             result = self.connection.execute("DELETE FROM level_roles WHERE guild_id=? AND level=?", (guild_id, level))
+            self.connection.execute("DELETE FROM preset_level_roles WHERE guild_id=? AND level=?", (guild_id, level))
             return result.rowcount > 0
+
+    def preset_level_roles(self, guild_id):
+        guild_id = snowflake(guild_id)
+        with self.lock:
+            rows = self.connection.execute("SELECT level, role_id FROM preset_level_roles WHERE guild_id=? ORDER BY level", (guild_id,)).fetchall()
+        return [(row["level"], row["role_id"]) for row in rows]
 
     def level_roles(self, guild_id):
         guild_id = snowflake(guild_id)

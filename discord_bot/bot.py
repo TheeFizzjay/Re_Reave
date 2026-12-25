@@ -399,7 +399,7 @@ class Bot(discord.Client):
             self.event_worker = asyncio.create_task(self.consume_events())
         link = discord.utils.oauth_url(self.user.id, permissions=discord.Permissions(administrator=True),
                                        scopes=("bot", "applications.commands"))
-        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, !setupupdate (or /setupupdate) for existing channels, or /help for community and moderation commands.")
+        print(f"\nOnline. Invite link:\n{link}\n\nUse /make for a new server, !setupupdate (or /setupupdate) for existing channels, !levelroles for 50 level rewards, or /help for community and moderation commands.")
         if self.event_http:
             mode = "bearer token" if self.event_http.token else "loopback only; no token required"
             print(f"Private event receiver: http://{self.event_http.host}:{self.event_http.port}/events ({mode})")
